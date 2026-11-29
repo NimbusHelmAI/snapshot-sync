@@ -40,6 +40,23 @@
 # snapshot on both disks, which on a large home snapshot is a lot of reading.
 # The decisive checks (read-only destination, Received UUID) always run.
 #
+# For a program driving the script (the UI's sync service):
+#
+# --ids ID,ID,... sends exactly these snapshots, in this order, and nothing else.
+# It needs exactly one --only and cannot be combined with --max or
+# --newest-first. The whole list is refused before anything is sent if any id
+# does not exist locally, is not read-only, is already on the destination, or
+# is listed twice.
+#
+# --progress-file FILE is rewritten as each snapshot starts: JSON with the
+# config, id, index, total, full or incremental, and the estimated size of a
+# full send. With pv installed, FILE.bytes gets pv's running byte count instead
+# of the progress bar.
+#
+# --result-file FILE is written at the end: JSON with, for each snapshot, ok,
+# failed or would-send (dry run), full or incremental, and seconds taken; or
+# the reason an --ids list was refused.
+#
 # Only one sync runs at a time per machine (flock on SYNC_LOCK_FILE, default
 # /run/lock/btrfs_snapshot_sync.lock); a second one stops at once.
 #
@@ -49,8 +66,12 @@ DRY_RUN=0
 QUICK_VERIFY=0
 NEWEST_FIRST=0
 MAX_SNAPSHOTS=5
+MAX_GIVEN=0
 ONLY=()
-USAGE="Usage: $0 [--dry-run] [--quick-verify] [--max N] [--newest-first] [--only NAME]... <dest_root_on_external_btrfs>"
+IDS_ARG=""
+PROGRESS_FILE=""
+RESULT_FILE=""
+USAGE="Usage: $0 [--dry-run] [--quick-verify] [--max N] [--newest-first] [--only NAME]... [--ids ID,ID...] [--progress-file FILE] [--result-file FILE] <dest_root_on_external_btrfs>"
 POSITIONAL=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -59,12 +80,24 @@ while [[ $# -gt 0 ]]; do
     --newest-first) NEWEST_FIRST=1 ;;
     --max)
       [[ $# -ge 2 ]] || { echo "ERROR: --max needs a number" >&2; exit 2; }
-      MAX_SNAPSHOTS="$2"; shift ;;
-    --max=*) MAX_SNAPSHOTS="${1#--max=}" ;;
+      MAX_SNAPSHOTS="$2"; MAX_GIVEN=1; shift ;;
+    --max=*) MAX_SNAPSHOTS="${1#--max=}"; MAX_GIVEN=1 ;;
     --only)
       [[ $# -ge 2 ]] || { echo "ERROR: --only needs a config name" >&2; exit 2; }
       ONLY+=("$2"); shift ;;
     --only=*) ONLY+=("${1#--only=}") ;;
+    --ids)
+      [[ $# -ge 2 ]] || { echo "ERROR: --ids needs a comma-separated list of snapshot ids" >&2; exit 2; }
+      IDS_ARG="$2"; shift ;;
+    --ids=*) IDS_ARG="${1#--ids=}" ;;
+    --progress-file)
+      [[ $# -ge 2 ]] || { echo "ERROR: --progress-file needs a path" >&2; exit 2; }
+      PROGRESS_FILE="$2"; shift ;;
+    --progress-file=*) PROGRESS_FILE="${1#--progress-file=}" ;;
+    --result-file)
+      [[ $# -ge 2 ]] || { echo "ERROR: --result-file needs a path" >&2; exit 2; }
+      RESULT_FILE="$2"; shift ;;
+    --result-file=*) RESULT_FILE="${1#--result-file=}" ;;
     -h|--help)
       echo "$USAGE"
       exit 0
@@ -75,6 +108,17 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 [[ "$MAX_SNAPSHOTS" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: --max must be a positive whole number, got '${MAX_SNAPSHOTS}'" >&2; exit 2; }
+
+# --ids: the caller names the snapshots; the script does not choose any itself.
+IDS=()
+if [[ -n "$IDS_ARG" ]]; then
+  [[ "$IDS_ARG" =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "ERROR: --ids must be a comma-separated list of numeric snapshot ids, got '${IDS_ARG}'" >&2; exit 2; }
+  IFS=, read -r -a IDS <<< "$IDS_ARG"
+  [[ ${#ONLY[@]} -eq 1 ]] || { echo "ERROR: --ids needs exactly one --only <config>" >&2; exit 2; }
+  [[ "$NEWEST_FIRST" -eq 0 && "$MAX_GIVEN" -eq 0 ]] || { echo "ERROR: --ids cannot be combined with --max or --newest-first" >&2; exit 2; }
+  dup=$(printf '%s\n' "${IDS[@]}" | sort | uniq -d | head -1)
+  [[ -z "$dup" ]] || { echo "ERROR: --ids lists snapshot ${dup} more than once" >&2; exit 2; }
+fi
 set -- "${POSITIONAL[@]+"${POSITIONAL[@]}"}"
 
 DEST_ROOT="${1:?${USAGE}}"
@@ -154,7 +198,9 @@ fi
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "Mode: **DRY RUN** — no data was transferred."
   fi
-  if [[ "$NEWEST_FIRST" -eq 1 ]]; then
+  if [[ ${#IDS[@]} -gt 0 ]]; then
+    echo "Plan: snapshots ${IDS[*]} only, in that order."
+  elif [[ "$NEWEST_FIRST" -eq 1 ]]; then
     echo "Plan: up to ${MAX_SNAPSHOTS} snapshot(s) per config, newest first."
   else
     echo "Plan: up to ${MAX_SNAPSHOTS} snapshot(s) per config, oldest first."
@@ -193,6 +239,69 @@ human_bytes() {
 
 get_file_count() {
   find "$1" -xdev | wc -l
+}
+
+# --- machine-readable progress and result (--progress-file, --result-file) ---
+
+# A JSON string literal. Ids and modes are plain words; paths may hold spaces
+# or quotes, so escape backslashes and double quotes.
+json_str() {
+  local s=${1//\\/\\\\}
+  s=${s//\"/\\\"}
+  printf '"%s"' "$s"
+}
+
+# Set by the main loop for the snapshot being sent; read by write_progress.
+PROG_ID=""
+PROG_INDEX=0
+PROG_TOTAL=0
+PROG_MODE=""
+
+# Args: estimated bytes of a full send, or "" for an incremental.
+write_progress() {
+  [[ -n "$PROGRESS_FILE" ]] || return 0
+  local tmp="${PROGRESS_FILE}.tmp.$$"
+  printf '{"config": %s, "id": %s, "index": %d, "total": %d, "mode": %s, "estimatedBytes": %s, "startedAt": %d, "bytesFile": %s}\n' \
+    "$(json_str "$cfg_name")" "$(json_str "$PROG_ID")" "$PROG_INDEX" "$PROG_TOTAL" \
+    "$(json_str "$PROG_MODE")" "${1:-null}" "$(date +%s)" "$(json_str "${PROGRESS_FILE}.bytes")" \
+    > "$tmp" && mv -f "$tmp" "$PROGRESS_FILE"
+  : > "${PROGRESS_FILE}.bytes"
+}
+
+# pv draws a bar for a person at a terminal. With --progress-file, nobody is
+# watching a terminal: pv -n writes a byte count every 2 seconds instead.
+run_pv() {
+  if [[ -n "$PROGRESS_FILE" ]]; then
+    pv -n -b -i 2 2>>"${PROGRESS_FILE}.bytes"
+  else
+    pv "${pv_flags[@]}"
+  fi
+}
+
+RESULT_ENTRIES=()
+# Args: id status mode seconds
+add_result() {
+  RESULT_ENTRIES+=("{\"id\": $(json_str "$1"), \"status\": $(json_str "$2"), \"mode\": $(json_str "$3"), \"seconds\": ${4:-0}}")
+}
+
+# Args: [error message]
+write_result() {
+  [[ -n "$RESULT_FILE" ]] || return 0
+  local err="${1:-}" tmp="${RESULT_FILE}.tmp.$$" entries dry=false err_json=null
+  local IFS=,
+  entries="${RESULT_ENTRIES[*]+${RESULT_ENTRIES[*]}}"
+  [[ "$DRY_RUN" -eq 1 ]] && dry=true
+  [[ -n "$err" ]] && err_json=$(json_str "$err")
+  {
+    printf '{\n'
+    printf '  "dryRun": %s,\n' "$dry"
+    printf '  "sent": %d,\n' "$TOTAL_SENT"
+    printf '  "failed": %d,\n' "$TOTAL_FAILED"
+    printf '  "error": %s,\n' "$err_json"
+    printf '  "report": %s,\n' "$(json_str "$REPORT_FILE")"
+    printf '  "results": [%s]\n' "$entries"
+    printf '}\n'
+  } > "$tmp" && mv -f "$tmp" "$RESULT_FILE"
 }
 
 # Resolve the standalone symlink-generator script — expected alongside this
@@ -250,6 +359,8 @@ run_send_receive() {
     log "  incremental send: size of the delta is not known in advance, so no percentage."
   fi
 
+  write_progress "${est_size:-}"
+
   if [[ "$DRY_RUN" -eq 1 ]]; then
     if [[ -n "$parent" ]]; then
       log "  [dry-run] would send incrementally, parent: ${parent}"
@@ -267,12 +378,12 @@ run_send_receive() {
     if [[ -n "$parent" ]]; then
       log "  running: btrfs send -v -p <parent> | pv | btrfs receive -v"
       btrfs send -v -p "$parent" "$src" 2>"$send_log" \
-        | pv "${pv_flags[@]}" \
+        | run_pv \
         | btrfs receive -v "$dest" 2>"$recv_log" || rc=$?
     else
       log "  running: btrfs send -v | pv | btrfs receive -v"
       btrfs send -v "$src" 2>"$send_log" \
-        | pv "${pv_flags[@]}" \
+        | run_pv \
         | btrfs receive -v "$dest" 2>"$recv_log" || rc=$?
     fi
   else
@@ -526,15 +637,43 @@ for cfg_name in "${!CONFIGS[@]}"; do
   mapfile -t all_snaps < <(find "$src_root" -mindepth 2 -maxdepth 2 -type d -name snapshot | sort "$sort_flags")
 
   to_send=()
-  for s in "${all_snaps[@]}"; do
-    snap_id=$(basename "$(dirname "$s")")
-    if [[ -d "${cfg_dest_root}/${snap_id}" ]]; then
-      continue   # already synced
+  if [[ ${#IDS[@]} -gt 0 ]]; then
+    # Exactly the listed snapshots, in the listed order. Any problem refuses
+    # the whole list, so a request never half-runs on a bad id.
+    bad=()
+    for id in "${IDS[@]}"; do
+      s="${src_root}/${id}/snapshot"
+      if [[ ! -d "$s" ]]; then
+        bad+=("${id}: no such local snapshot")
+      elif ! is_ro_subvol "$s"; then
+        bad+=("${id}: not a read-only snapshot")
+      elif [[ -e "${cfg_dest_root}/${id}" ]]; then
+        bad+=("${id}: already on the backup disk")
+      else
+        to_send+=("$s")
+      fi
+    done
+    if [[ ${#bad[@]} -gt 0 ]]; then
+      {
+        echo "- refused, nothing was sent:"
+        printf '  - %s\n' "${bad[@]}"
+      } >> "$REPORT_FILE"
+      reason=$(printf '%s; ' "${bad[@]}")
+      reason="refused: ${reason%; }"
+      write_result "$reason"
+      die "$reason"
     fi
-    is_ro_subvol "$s" || continue
-    to_send+=("$s")
-    [[ ${#to_send[@]} -ge $MAX_SNAPSHOTS ]] && break
-  done
+  else
+    for s in "${all_snaps[@]}"; do
+      snap_id=$(basename "$(dirname "$s")")
+      if [[ -d "${cfg_dest_root}/${snap_id}" ]]; then
+        continue   # already synced
+      fi
+      is_ro_subvol "$s" || continue
+      to_send+=("$s")
+      [[ ${#to_send[@]} -ge $MAX_SNAPSHOTS ]] && break
+    done
+  fi
 
   if [[ ${#to_send[@]} -eq 0 ]]; then
     log "Config '${cfg_name}': nothing new to send (already synced or none found)."
@@ -551,7 +690,9 @@ for cfg_name in "${!CONFIGS[@]}"; do
   # as full sends. See usable_parent().
   parent_simulated=0
 
+  idx=0
   for snap in "${to_send[@]}"; do
+    idx=$((idx + 1))
     snap_id=$(basename "$(dirname "$snap")")
     dest_target="${cfg_dest_root}/${snap_id}"
 
@@ -565,17 +706,20 @@ for cfg_name in "${!CONFIGS[@]}"; do
       parent_arg=""
       send_mode="full"
     fi
+    PROG_ID="$snap_id"; PROG_INDEX=$idx; PROG_TOTAL=${#to_send[@]}; PROG_MODE="$send_mode"
 
     if ! run_send_receive "$parent_arg" "$snap" "$cfg_dest_root" "${cfg_name}_${snap_id}"; then
       log "[${cfg_name}] send/receive FAILED for ${snap_id} (${send_mode}) — see ${LOG_DIR}."
       echo "- **${snap_id}**: send/receive FAILED (${send_mode})" >> "$REPORT_FILE"
       TOTAL_FAILED=$((TOTAL_FAILED + 1))
+      add_result "$snap_id" failed "$send_mode" "$(( $(date +%s) - start_ts ))"
       continue
     fi
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
       echo "- **${snap_id}**: would send (${send_mode})" >> "$REPORT_FILE"
       TOTAL_SENT=$((TOTAL_SENT + 1))
+      add_result "$snap_id" would-send "$send_mode" 0
       # Pretend it landed, so the rest of the run plans incrementals off it
       # exactly as a real run would.
       last_synced="$snap"
@@ -598,6 +742,7 @@ for cfg_name in "${!CONFIGS[@]}"; do
     if sanity_check "$snap" "$dest_target" "$cfg_name/${snap_id}"; then
       log "[${cfg_name}] ${snap_id}: OK"
       TOTAL_SENT=$((TOTAL_SENT + 1))
+      add_result "$snap_id" ok "$send_mode" "$elapsed"
       echo "$snap" > "$state_file"
       last_synced="$snap"
 
@@ -611,15 +756,19 @@ for cfg_name in "${!CONFIGS[@]}"; do
       fi
 
       if [[ -n "$SYMLINK_SCRIPT" ]]; then
-        "$SYMLINK_SCRIPT" "$cfg_dest_root" "$snap_id" "${cfg_dest_root}/${snap_id}.info.xml"
+        # Always the backup layout here; see --layout in generate_snapshot_link.sh.
+        "$SYMLINK_SCRIPT" --layout backup "$cfg_dest_root" "$snap_id" "${cfg_dest_root}/${snap_id}.info.xml"
       fi
     else
       log "[${cfg_name}] ${snap_id}: SANITY CHECK FAILED — leaving state file untouched."
       TOTAL_FAILED=$((TOTAL_FAILED + 1))
+      add_result "$snap_id" failed "$send_mode" "$elapsed"
     fi
     echo >> "$REPORT_FILE"
   done
 done
+
+write_result
 
 {
   echo "## Summary"
