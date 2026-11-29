@@ -663,6 +663,222 @@ app.get('/api/delete-requests/:requestId', (req: Request, res: Response) => {
   return res.status(404).json({ error: 'No such delete request' });
 });
 
+// Sync requests (NHA-93). The API checks a batch against what it can see and
+// queues it. The host runs scripts/sync_requests.py as root, which hands the batch
+// to btrfs_snapshot_sync.sh; that script checks every snapshot again before it
+// sends anything. Only one sync is queued or running at a time.
+const SYNC_DIR = process.env.SYNC_DIR || '';
+const SYNC_BATCH_MAX = 20;
+
+/** Id of the sync request that is queued or running, or null. Its request file stays until the host finishes it. */
+function syncInProgress(): string | null {
+  try {
+    const pending = fs.readdirSync(path.join(SYNC_DIR, 'requests')).filter((n) => n.endsWith('.json'));
+    return pending.length > 0 ? pending.sort()[0].replace(/\.json$/, '') : null;
+  } catch (error) {
+    if (isMissingError(error)) return null;
+    throw error;
+  }
+}
+
+interface SyncProgress {
+  config?: string;
+  id?: string;
+  index?: number;
+  total?: number;
+  mode?: string;
+  estimatedBytes?: number | null;
+  startedAt?: number;
+  /** Bytes sent so far for this snapshot, from pv; null when pv is not installed. */
+  bytesSent: number | null;
+}
+
+/** The snapshot a running sync is sending, from the files the sync script rewrites as it goes. */
+function readSyncProgress(requestId: string): SyncProgress | null {
+  const file = path.join(SYNC_DIR, 'progress', `${requestId}.json`);
+  let progress: Record<string, unknown>;
+  try {
+    progress = JSON.parse(readTextFile(file));
+  } catch {
+    return null; // not started on a snapshot yet, or between two writes
+  }
+  let bytesSent: number | null = null;
+  try {
+    const lines = readTextFile(`${file}.bytes`).trim().split('\n');
+    const last = Number(lines[lines.length - 1]);
+    bytesSent = Number.isFinite(last) && lines[lines.length - 1] !== '' ? last : null;
+  } catch {
+    bytesSent = null;
+  }
+  // bytesFile is a host path; the browser has no use for it.
+  const { bytesFile: _hostPath, ...rest } = progress;
+  return { ...(rest as Omit<SyncProgress, 'bytesSent'>), bytesSent };
+}
+
+app.post('/api/sync-requests', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as { config?: unknown; ids?: unknown; path?: unknown; dryRun?: unknown };
+  const config = body.config;
+  if (typeof config !== 'string' || !(CONFIG_NAMES as readonly string[]).includes(config)) {
+    return res.status(400).json({ error: 'Unknown config' });
+  }
+  const ids = body.ids;
+  if (
+    !Array.isArray(ids) ||
+    ids.length === 0 ||
+    ids.length > SYNC_BATCH_MAX ||
+    !ids.every((id) => typeof id === 'string' && /^[0-9]+$/.test(id))
+  ) {
+    return res.status(400).json({ error: `Pick 1 to ${SYNC_BATCH_MAX} snapshots by number` });
+  }
+  const batch = ids as string[];
+  if (new Set(batch).size !== batch.length) {
+    return res.status(400).json({ error: 'Duplicate snapshot ids' });
+  }
+  const queryPath = typeof body.path === 'string' ? body.path : '';
+  if (!queryPath || !isBackupPath(queryPath)) {
+    return res.status(400).json({ error: 'path must be the backup disk' });
+  }
+  if (!isMountPoint(queryPath)) {
+    return res.status(503).json({ error: 'Backup disk is not mounted; syncing is blocked until it is' });
+  }
+  if (!SYNC_DIR) {
+    return res.status(503).json({ error: 'SYNC_DIR is not set' });
+  }
+
+  // Oldest first, so each snapshot can be sent as an incremental off the one before it.
+  const ordered = [...batch].sort((a, b) => Number(a) - Number(b));
+  const localIds = new Set(listSnapshotIds(localConfigDir(config)) ?? []);
+  const backupDir = backupConfigDir(queryPath, config);
+  const refused: { id: string; reason: string }[] = [];
+  for (const id of ordered) {
+    if (!localIds.has(id)) refused.push({ id, reason: 'not on the local disk' });
+    else if (existsSync(path.join(backupDir, id))) refused.push({ id, reason: 'already on the backup disk' });
+  }
+  const refusedIds = new Set(refused.map((r) => r.id));
+  const allowed = ordered.filter((id) => !refusedIds.has(id));
+
+  let busy: string | null;
+  try {
+    busy = syncInProgress();
+  } catch (error) {
+    return res.status(500).json({ error: describeError(error) });
+  }
+  // dryRun: the dialog shows the plan before the user confirms. Nothing is queued.
+  if (body.dryRun === true) {
+    return res.json({ allowed, refused, busy: busy !== null });
+  }
+  if (busy) {
+    return res.status(409).json({ error: 'A sync is already queued or running; wait for it to finish', requestId: busy });
+  }
+  if (refused.length > 0) {
+    return res.status(409).json({ error: 'Some snapshots cannot be synced', refused });
+  }
+
+  const requestId = randomUUID();
+  const requestsDir = path.join(SYNC_DIR, 'requests');
+  const file = path.join(requestsDir, `${requestId}.json`);
+  try {
+    fs.mkdirSync(requestsDir, { recursive: true });
+    fs.writeFileSync(
+      `${file}.tmp`,
+      JSON.stringify({ requestId, config, ids: allowed, path: queryPath, requestedAt: new Date().toISOString() }),
+    );
+    fs.renameSync(`${file}.tmp`, file);
+  } catch (error) {
+    const message = describeError(error);
+    console.error(`Could not write sync request ${file}: ${message}`);
+    return res.status(500).json({ error: message });
+  }
+  return res.status(202).json({ requestId });
+});
+
+/** The sync that is queued or running, if any, so the UI can show it after a reload. Registered before /:requestId. */
+app.get('/api/sync-requests/current', (_req: Request, res: Response) => {
+  if (!SYNC_DIR) return res.json({ requestId: null });
+  try {
+    return res.json({ requestId: syncInProgress() });
+  } catch (error) {
+    return res.status(500).json({ error: describeError(error) });
+  }
+});
+
+/** The sync script's report names: sync_report_YYYYmmdd_HHMMSS[_dryrun].md, under <backup disk>/reports. */
+const SYNC_REPORT_RE = /^sync_report_[0-9]{8}_[0-9]{6}(_dryrun)?\.md$/;
+const SYNC_LOG_TAIL_LINES = 200;
+
+/**
+ * The report of a finished sync, and the tail of its run log. The report path in
+ * the result is a host path; only its file name is used, and it is read from the
+ * reports folder of the backup disk, so the result file cannot point anywhere else.
+ */
+app.get('/api/sync-requests/:requestId/report', (req: Request, res: Response) => {
+  const requestId = req.params.requestId;
+  if (!REQUEST_ID_RE.test(requestId)) {
+    return res.status(400).json({ error: 'invalid request id' });
+  }
+  if (!SYNC_DIR) {
+    return res.status(503).json({ error: 'SYNC_DIR is not set' });
+  }
+  let result: { report?: unknown; path?: unknown };
+  try {
+    result = JSON.parse(readTextFile(path.join(SYNC_DIR, 'results', `${requestId}.json`)));
+  } catch (error) {
+    if (isMissingError(error)) return res.status(404).json({ error: 'No such sync request' });
+    return res.status(500).json({ error: describeError(error) });
+  }
+
+  let report: string | null = null;
+  let reportPath: string | null = null;
+  let reportError: string | null = null;
+  const name = typeof result.report === 'string' ? path.basename(result.report) : '';
+  if (name && SYNC_REPORT_RE.test(name)) {
+    // The disk the sync wrote to, as the request named it; the API already checked it was the backup disk.
+    const disk = typeof result.path === 'string' && isBackupPath(result.path) ? result.path : BACKUP_DISK;
+    reportPath = path.join(disk, 'reports', name);
+    try {
+      report = readTextFile(reportPath);
+    } catch (error) {
+      reportError = isMissingError(error) ? 'the report file is gone' : describeError(error);
+    }
+  } else {
+    reportError = 'this sync wrote no report';
+  }
+
+  let log: string | null = null;
+  try {
+    const lines = readTextFile(path.join(SYNC_DIR, 'results', `${requestId}.log`)).split('\n');
+    log = lines.slice(-SYNC_LOG_TAIL_LINES).join('\n');
+  } catch {
+    log = null;
+  }
+  return res.json({ reportPath, report, reportError, log });
+});
+
+app.get('/api/sync-requests/:requestId', (req: Request, res: Response) => {
+  const requestId = req.params.requestId;
+  if (!REQUEST_ID_RE.test(requestId)) {
+    return res.status(400).json({ error: 'invalid request id' });
+  }
+  if (!SYNC_DIR) {
+    return res.status(503).json({ error: 'SYNC_DIR is not set' });
+  }
+  try {
+    const result = JSON.parse(readTextFile(path.join(SYNC_DIR, 'results', `${requestId}.json`)));
+    if (result && result.status === 'running') {
+      result.progress = readSyncProgress(requestId);
+    }
+    return res.json(result);
+  } catch (error) {
+    if (!isMissingError(error)) {
+      return res.status(500).json({ error: describeError(error) });
+    }
+  }
+  if (existsSync(path.join(SYNC_DIR, 'requests', `${requestId}.json`))) {
+    return res.status(202).json({ status: 'pending' });
+  }
+  return res.status(404).json({ error: 'No such sync request' });
+});
+
 // Get snapshot details
 app.get('/api/snapshots/:config/:id', (req: Request, res: Response) => {
   try {

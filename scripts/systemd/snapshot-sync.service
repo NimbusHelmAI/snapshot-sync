@@ -1,0 +1,15 @@
+# Runs the queued snapshot syncs to the backup disk as root (NHA-93). Installed
+# by scripts/install_sync_units.sh, which fills in the @...@ values.
+# @LIB@ holds root-owned copies of sync_requests.py, btrfs_snapshot_sync.sh and
+# generate_snapshot_link.sh, outside any checkout.
+[Unit]
+Description=Run queued snapshot syncs to the backup disk
+
+[Service]
+Type=oneshot
+# A full send can take hours; never time it out.
+TimeoutStartSec=infinity
+Environment=BACKUP_DISK=@BACKUP_DISK@
+Environment=SYNC_DIR=@SYNC_DIR@
+Environment=SRC_SNAPSHOT_DIR=@SRC_SNAPSHOT_DIR@
+ExecStart=/usr/bin/python3 @LIB@/sync_requests.py --sync-dir @SYNC_DIR@

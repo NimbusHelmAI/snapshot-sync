@@ -7,8 +7,8 @@
  * Center: Bidirectional sync buttons
  */
 
-import React, { useState, useEffect } from 'react';
-import { loadConfigStatus, syncSnapshots, loadSnapshots, loadBackupPath, saveBackupPath, loadBackupLinks, loadLocalLinks } from '../utils/snapshotApi';
+import React, { useState, useEffect, useRef } from 'react';
+import { loadConfigStatus, loadSnapshots, loadCurrentSync, loadSyncResult, loadBackupPath, saveBackupPath, loadBackupLinks, loadLocalLinks } from '../utils/snapshotApi';
 import { browseSnapshot, previewFile, formatSize, formatModified } from '../utils/snapshotApi';
 import type { BrowseItem, BrowseTarget, FilePreview } from '../types';
 import styles from './SnapshotComparison.module.css';
@@ -17,11 +17,27 @@ import { SnapshotActionMenu } from './SnapshotActionMenu';
 import type { MenuItem } from './SnapshotActionMenu';
 import { chainOf } from '../utils/snapshotChains';
 import { DeleteDialog } from './DeleteDialog';
-import type { DeleteResult, DeleteSide } from '../utils/snapshotApi';
+import { SyncDialog } from './SyncDialog';
+import type { DeleteResult, DeleteSide, SyncResult } from '../utils/snapshotApi';
 
-/** Shown on the controls that are deliberately inert until NHA-93 lands. */
+/** Shown on Restore and on ←, which are still inert (NHA-93 covers only local → backup). */
 const SYNC_DISABLED_HINT =
-  'Not implemented yet — snapshot sync and restore are tracked in NHA-93';
+  'Not implemented yet — restoring from the backup disk is tracked separately from NHA-93';
+
+/**
+ * What the sync dialog shows: a new batch of selected local snapshots to send, or
+ * (with requestId) a sync already queued or running on the host.
+ */
+interface SyncTarget {
+  config?: string;
+  ids?: string[];
+  requestId?: string;
+  backupLabel: string;
+  backupPath: string;
+}
+
+/** How often the page checks the host for a queued or running sync. */
+const SYNC_WATCH_MS = 5000;
 
 /**
  * Separator inside state keys. NUL rather than something readable like '::'
@@ -147,6 +163,10 @@ export const SnapshotComparison: React.FC = () => {
   // The open row menu (⋯ or right-click). Null means closed.
   const [menu, setMenu] = useState<SnapshotMenu | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
+  const [syncTarget, setSyncTarget] = useState<SyncTarget | null>(null);
+  // The sync queued or running on the host, if any. Lets the page show a sync
+  // whose dialog was closed, or that started before a reload.
+  const [activeSync, setActiveSync] = useState<string | null>(null);
 
   // File preview, layered over the browse list. Null means nothing is open.
   const [preview, setPreview] = useState<FilePreview | null>(null);
@@ -401,33 +421,104 @@ export const SnapshotComparison: React.FC = () => {
     y: number
   ) => setMenu({ diskPath, diskType, config, snapshotId, x, y });
 
-  const handleSync = async (direction: 'leftToRight' | 'rightToLeft') => {
-    if (selectedConfigs.size === 0) {
-      setError('No configs selected');
-      return;
-    }
+  // Sync goes one way only: from the local disk to the backup disk, whichever side each is on.
+  const localDisk = left.type === 'local' ? left : right.type === 'local' ? right : null;
+  const backupDisk = left.type === 'external' ? left : right.type === 'external' ? right : null;
 
-    setLoading(true);
-    setError(null);
-    try {
-      const [source, target] =
-        direction === 'leftToRight' ? [left, right] : [right, left];
-
-      await syncSnapshots(
-        source.path,
-        target.path,
-        Array.from(selectedConfigs)
-      );
-
-      await refreshConfigs();
-      setSelectedConfigs(new Set());
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Sync error';
-      setError(msg);
-    } finally {
-      setLoading(false);
-    }
+  /** The local selection, grouped by config: { config: [ids] }. */
+  const localSelection = (): Record<string, string[]> => {
+    const byConfig: Record<string, string[]> = {};
+    if (!localDisk) return byConfig;
+    const prefix = localDisk.path + KEY_SEP;
+    selectedSnapshots.forEach((k) => {
+      if (!k.startsWith(prefix)) return;
+      const [config, id] = k.slice(prefix.length).split(KEY_SEP);
+      (byConfig[config] ||= []).push(id);
+    });
+    return byConfig;
   };
+
+  /** Why the sync button is off, or null when it can open the dialog. */
+  const syncBlockedReason = (): string | null => {
+    if (!localDisk || !backupDisk) return 'Needs a local disk and a backup disk';
+    if (!backupDisk.mounted) return `The backup disk is not mounted at ${backupDisk.path}`;
+    if (activeSync) return 'A sync is already running; wait for it to finish';
+    const configs = Object.keys(localSelection());
+    if (configs.length === 0) return 'Select local snapshots to send to the backup disk';
+    if (configs.length > 1) return 'Select snapshots of one config at a time';
+    return null;
+  };
+
+  /** Opens the sync dialog for the selected local snapshots of one config. */
+  const openSync = (configName?: string, ids?: string[]) => {
+    if (!backupDisk) return;
+    let config = configName;
+    let chosen = ids;
+    if (!config || !chosen) {
+      const entries = Object.entries(localSelection());
+      if (entries.length !== 1) return;
+      [config, chosen] = entries[0];
+    }
+    setSyncTarget({
+      config,
+      ids: [...chosen].sort((a, b) => Number(a) - Number(b)),
+      backupLabel: backupDisk.label,
+      backupPath: backupDisk.path,
+    });
+  };
+
+  // Watch the host for a queued or running sync. When one ends while its dialog is
+  // closed, apply its result here, as the dialog would have.
+  const handleSyncDoneRef = useRef<(result: SyncResult) => void>(() => undefined);
+  useEffect(() => {
+    let alive = true;
+    let last: string | null = null;
+    const check = async () => {
+      let current: string | null;
+      try {
+        current = await loadCurrentSync();
+      } catch {
+        return; // the API is restarting, or sync is not set up; try again next time
+      }
+      if (!alive) return;
+      if (last && current !== last) {
+        try {
+          const result = await loadSyncResult(last);
+          if (alive && result.status !== 'pending' && result.status !== 'running') {
+            handleSyncDoneRef.current(result);
+          }
+        } catch {
+          // the result is gone or unreadable; the next reload shows the lists as they are
+        }
+      }
+      last = current;
+      setActiveSync(current);
+    };
+    check();
+    const timer = setInterval(check, SYNC_WATCH_MS);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, []);
+
+  /** Opens the sync dialog on the sync that is queued or running on the host. */
+  const showActiveSync = () => {
+    if (!activeSync || !backupDisk) return;
+    setSyncTarget({ requestId: activeSync, backupLabel: backupDisk.label, backupPath: backupDisk.path });
+  };
+
+  /** After a sync: deselect what reached the backup disk and reload both lists. */
+  const handleSyncDone = (result: SyncResult) => {
+    const config = result.config ?? syncTarget?.config;
+    const backupPath = result.path ?? syncTarget?.backupPath;
+    if (!config || !backupPath) return;
+    const sent = (result.results ?? []).filter((r) => r.status === 'ok').map((r) => r.id);
+    if (localDisk && sent.length > 0) deselectSnapshots(localDisk.path, config, sent);
+    reloadSnapshots(backupPath, config);
+    refreshConfigs();
+  };
+  handleSyncDoneRef.current = handleSyncDone;
 
   /**
    * Loads one directory of a snapshot into the browse modal.
@@ -691,33 +782,44 @@ export const SnapshotComparison: React.FC = () => {
           onOpenMenu={openMenu}
           onClearSelection={clearSelection}
           onDelete={openDelete}
+          onSync={backupDisk?.mounted ? openSync : undefined}
         />
 
         {/*
-          Sync is disabled until NHA-93. POST /api/sync does not exist yet, so
-          these buttons would post to a route the backend does not serve and
-          fail with a 404. Left visible so the layout is stable, but inert and
-          labelled, rather than shipping a control that silently does nothing.
+          → sends the selected local snapshots to the backup disk (NHA-93). It points
+          from the local panel to the backup panel, so its direction follows a swap.
+          ← (restore from the backup disk) is not implemented yet and stays inert.
         */}
-        <div className={styles.center}>
-          <button
-            className={styles.syncRightBtn}
-            disabled
-            onClick={() => handleSync('leftToRight')}
-            title={SYNC_DISABLED_HINT}
-          >
-            →
-          </button>
-          <button
-            className={styles.syncLeftBtn}
-            disabled
-            onClick={() => handleSync('rightToLeft')}
-            title={SYNC_DISABLED_HINT}
-          >
-            ←
-          </button>
-          <p className={styles.pendingNote}>Sync not yet implemented</p>
-        </div>
+        {(() => {
+          const blocked = syncBlockedReason();
+          const toRight = left.type === 'local';
+          const syncBtn = (
+            <button
+              className={toRight ? styles.syncRightBtn : styles.syncLeftBtn}
+              disabled={blocked !== null}
+              onClick={() => openSync()}
+              title={blocked ?? 'Send the selected local snapshots to the backup disk'}
+            >
+              {toRight ? '→' : '←'}
+            </button>
+          );
+          const restoreBtn = (
+            <button
+              className={toRight ? styles.syncLeftBtn : styles.syncRightBtn}
+              disabled
+              title={SYNC_DISABLED_HINT}
+            >
+              {toRight ? '←' : '→'}
+            </button>
+          );
+          return (
+            <div className={styles.center}>
+              {toRight ? syncBtn : restoreBtn}
+              {toRight ? restoreBtn : syncBtn}
+              <p className={styles.pendingNote}>{blocked ?? 'Ready to sync'}</p>
+            </div>
+          );
+        })()}
 
         <DiskPanel
           disk={right}
@@ -736,6 +838,7 @@ export const SnapshotComparison: React.FC = () => {
           onOpenMenu={openMenu}
           onClearSelection={clearSelection}
           onDelete={openDelete}
+          onSync={backupDisk?.mounted ? openSync : undefined}
         />
       </div>
 
@@ -748,6 +851,17 @@ export const SnapshotComparison: React.FC = () => {
           ids={deleteTarget.ids}
           onClose={() => setDeleteTarget(null)}
           onDone={handleDeleteDone}
+        />
+      )}
+      {syncTarget && (
+        <SyncDialog
+          config={syncTarget.config}
+          ids={syncTarget.ids}
+          requestId={syncTarget.requestId}
+          backupLabel={syncTarget.backupLabel}
+          backupPath={syncTarget.backupPath}
+          onClose={() => setSyncTarget(null)}
+          onDone={handleSyncDone}
         />
       )}
       {menu && (() => {
@@ -779,6 +893,14 @@ export const SnapshotComparison: React.FC = () => {
       <div className={styles.status}>
         <span>{selectedConfigs.size} config(s) selected</span>
         {loading && <span>Refreshing…</span>}
+        {activeSync && !syncTarget && (
+          <span style={{ marginLeft: 16 }}>
+            ⟳ A sync to the backup disk is running{' '}
+            <button className={styles.actionBtn} onClick={showActiveSync} disabled={!backupDisk}>
+              Show
+            </button>
+          </span>
+        )}
       </div>
     </div>
   );
@@ -815,6 +937,8 @@ interface DiskPanelProps {
   onClearSelection: (diskPath: string, configName: string) => void;
   /** Opens the delete dialog for the selected ids of one config on this disk. */
   onDelete: (disk: DiskSide, configName: string, ids: string[]) => void;
+  /** Opens the sync dialog for the selected ids of one local config; unset when sync is off. */
+  onSync?: (configName: string, ids: string[]) => void;
 }
 
 const DiskPanel: React.FC<DiskPanelProps> = ({
@@ -832,6 +956,7 @@ const DiskPanel: React.FC<DiskPanelProps> = ({
   onOpenMenu,
   onClearSelection,
   onDelete,
+  onSync,
   // selectedConfig and onConfigSelect - TODO: implement config override UI
 }) => {
   const icon = disk.type === 'local' ? '💾' : '💿';
@@ -897,6 +1022,15 @@ const DiskPanel: React.FC<DiskPanelProps> = ({
                         Delete…
                       </button>
                     )}
+                    {disk.type === 'local' && onSync && (
+                      <button
+                        className={styles.actionBtn}
+                        onClick={() => onSync(cfg.name, selectedIds)}
+                        title="Send the selected snapshots to the backup disk"
+                      >
+                        Sync to backup…
+                      </button>
+                    )}
                   </div>
                 )}
                 {snapshots ? (
@@ -930,7 +1064,7 @@ const DiskPanel: React.FC<DiskPanelProps> = ({
                   <div key={snapId} className={styles.selectedSnapshot}>
                     <span className={styles.snapshotId}>📸 {snapId}</span>
                     <div className={styles.actionButtons}>
-                      {/* Restore is a stub until NHA-93. */}
+                      {/* Restore from the backup disk is not implemented yet. */}
                       <button
                         className={styles.actionBtn}
                         onClick={() => onBrowse(cfg.name, snapId, disk.path)}
