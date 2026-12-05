@@ -1,0 +1,11 @@
+# Starts snapshot-sync.service when a sync request file appears (NHA-93).
+# Installed by scripts/install_sync_units.sh.
+[Unit]
+Description=Watch for queued snapshot syncs
+
+[Path]
+PathChanged=@SYNC_DIR@/requests
+Unit=snapshot-sync.service
+
+[Install]
+WantedBy=multi-user.target

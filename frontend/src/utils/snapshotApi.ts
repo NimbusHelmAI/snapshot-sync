@@ -66,26 +66,6 @@ export async function loadConfigStatus(
 /**
  * Syncs snapshots between source and target paths
  */
-export async function syncSnapshots(
-  sourcePath: string,
-  targetPath: string,
-  configs: string[]
-): Promise<void> {
-  const response = await fetch(`${apiBaseUrl}/api/sync`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      sourcePath,
-      targetPath,
-      configs,
-    }),
-  });
-  
-  if (!response.ok) {
-    throw new Error('Sync failed');
-  }
-}
-
 /**
  * Lists one directory inside a snapshot.
  *
@@ -333,4 +313,105 @@ export async function loadDeleteResult(requestId: string): Promise<DeleteResult 
   if (response.status === 202) return null;
   await throwIfNotOk(response, 'Could not read the delete result');
   return response.json();
+}
+
+/** What a sync would send, before the user confirms it. Nothing is queued by a preview. */
+export interface SyncPlan {
+  /** Snapshots that would be sent, oldest first. */
+  allowed: string[];
+  /** Snapshots that would not be sent, and why. */
+  refused: { id: string; reason: string }[];
+  /** True when another sync is already queued or running; a new one is refused until it ends. */
+  busy: boolean;
+}
+
+/** The snapshot a running sync is sending. */
+export interface SyncProgress {
+  id?: string;
+  /** 1-based position of this snapshot in the batch. */
+  index?: number;
+  total?: number;
+  mode?: 'full' | 'incremental';
+  /** Size of a full send, for a percentage; null for an incremental, whose size is not known in advance. */
+  estimatedBytes?: number | null;
+  /** Bytes sent so far for this snapshot; null when pv is not installed on the host. */
+  bytesSent: number | null;
+  /** When the host started sending this snapshot, in seconds since the epoch. */
+  startedAt?: number;
+}
+
+export type SyncStatus = 'pending' | 'running' | 'done' | 'partial' | 'refused' | 'failed';
+
+/** A queued sync, as the host reports it. Fields beyond status appear once the host has picked it up. */
+export interface SyncResult {
+  status: SyncStatus;
+  requestId?: string;
+  config?: string;
+  ids?: string[];
+  path?: string;
+  results?: { id: string; status: 'ok' | 'failed' | 'would-send'; mode: string; seconds: number }[];
+  sent?: number;
+  failed?: number;
+  error?: string | null;
+  report?: string | null;
+  startedAt?: string;
+  finishedAt?: string;
+  progress?: SyncProgress | null;
+}
+
+async function postSync(body: { config: string; ids: string[]; path: string; dryRun?: boolean }): Promise<Response> {
+  return fetch(`${apiBaseUrl}/api/sync-requests`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+/** Previews a sync to the backup disk: what would be sent, oldest first, and what would be refused. */
+export async function previewSync(configName: string, ids: string[], path: string): Promise<SyncPlan> {
+  const response = await postSync({ config: configName, ids, path, dryRun: true });
+  await throwIfNotOk(response, 'Could not check the sync');
+  return response.json();
+}
+
+/**
+ * Queues a sync for the host to run. Returns the request id to poll with
+ * loadSyncResult. A 409 means another sync is running or the batch changed.
+ */
+export async function requestSync(configName: string, ids: string[], path: string): Promise<string> {
+  const response = await postSync({ config: configName, ids, path });
+  await throwIfNotOk(response, 'Could not queue the sync');
+  const data = await response.json();
+  return data.requestId;
+}
+
+/** Reads the state of a queued sync: pending, running (with progress), or its final result. */
+export async function loadSyncResult(requestId: string): Promise<SyncResult> {
+  const response = await fetch(`${apiBaseUrl}/api/sync-requests/${encodeURIComponent(requestId)}`);
+  if (response.status === 202) return { status: 'pending' };
+  await throwIfNotOk(response, 'Could not read the sync result');
+  return response.json();
+}
+
+/** A finished sync's report (markdown, from the backup disk) and the tail of its run log. */
+export interface SyncReport {
+  reportPath: string | null;
+  report: string | null;
+  /** Why there is no report, when there is none. */
+  reportError: string | null;
+  log: string | null;
+}
+
+export async function loadSyncReport(requestId: string): Promise<SyncReport> {
+  const response = await fetch(`${apiBaseUrl}/api/sync-requests/${encodeURIComponent(requestId)}/report`);
+  await throwIfNotOk(response, 'Could not read the sync report');
+  return response.json();
+}
+
+/** The id of the sync that is queued or running on the host, or null. */
+export async function loadCurrentSync(): Promise<string | null> {
+  const response = await fetch(`${apiBaseUrl}/api/sync-requests/current`);
+  await throwIfNotOk(response, 'Could not check for a running sync');
+  const data = await response.json();
+  return data.requestId ?? null;
 }

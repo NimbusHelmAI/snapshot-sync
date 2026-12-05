@@ -51,6 +51,9 @@ mountpoint -q "$BACKUP_DISK" || echo "⚠️  $BACKUP_DISK is not mounted; the b
 # starts when this fails; only delete is unavailable.
 scripts/ensure_delete_units.sh --backup-disk "$BACKUP_DISK" \
   || echo "⚠️  the host delete units are not ready; deleting snapshots will not work"
+# Syncing to the backup disk needs the host sync units (NHA-93), checked the same way.
+scripts/ensure_sync_units.sh --backup-disk "$BACKUP_DISK" --src-snapshot-dir "$SRC_SNAPSHOT_DIR" \
+  || echo "⚠️  the host sync units are not ready; syncing snapshots will not work"
 $COMPOSE up -d --build api
 for i in $(seq 1 120); do
   curl -fsS http://127.0.0.1:3001/api/health >/dev/null 2>&1 && break
