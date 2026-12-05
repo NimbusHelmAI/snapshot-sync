@@ -45,6 +45,8 @@ export interface SyncDialogProps {
   requestId?: string;
   backupLabel: string;
   backupPath: string;
+  /** Drops snapshots from the page's selection (used by "Deselect refused"). */
+  onDeselect?: (ids: string[]) => void;
   onClose: () => void;
   /** Called once with the final result, so the caller can reload and deselect. */
   onDone: (result: SyncResult) => void;
@@ -70,6 +72,7 @@ export const SyncDialog: React.FC<SyncDialogProps> = ({
   requestId: watchId,
   backupLabel,
   backupPath,
+  onDeselect,
   onClose,
   onDone,
 }) => {
@@ -289,7 +292,19 @@ export const SyncDialog: React.FC<SyncDialogProps> = ({
                       </li>
                     ))}
                   </ul>
-                  <p className={styles.note}>Deselect these snapshots and open the dialog again to send the rest.</p>
+                  {plan.allowed.length > 0 ? (
+                    <button
+                      className={styles.secondary}
+                      onClick={() => {
+                        onDeselect?.(plan.refused.map((r) => r.id));
+                        setPlan({ ...plan, refused: [] });
+                      }}
+                    >
+                      Deselect these and send the other {plan.allowed.length}
+                    </button>
+                  ) : (
+                    <p className={styles.note}>Nothing else in the selection can be sent.</p>
+                  )}
                 </section>
               )}
             </>

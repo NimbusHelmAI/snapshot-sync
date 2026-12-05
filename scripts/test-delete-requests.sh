@@ -179,4 +179,39 @@ test -e "$bad.invalid"
 test ! -e "$T/results/11111111-2222-3333-4444-555555555555.json"
 test ! -s "$T/deletes.log"
 
+# Writes one leftover request and prints its id: submit_leftover <comma-ids>.
+submit_leftover() {
+  python3 - "$T" "$1" <<'PY'
+import json, os, sys, uuid
+t, ids = sys.argv[1:]
+rid = str(uuid.uuid4())
+req = {"requestId": rid, "kind": "leftover", "config": "root", "side": "source",
+       "ids": ids.split(","), "requestedAt": "2026-11-29T00:00:00Z"}
+os.makedirs(os.path.join(t, "requests"), exist_ok=True)
+with open(os.path.join(t, "requests", rid + ".json"), "w", encoding="utf-8") as f:
+    json.dump(req, f)
+print(rid)
+PY
+}
+
+# 12. Leftovers: 20 holds only snapper metadata and is removed; 21 holds an extra
+#     file and 10 holds a snapshot, so both are refused; 99 does not exist.
+fixture
+mkdir -p "$T/root/20" "$T/root/21"
+echo '<snapshot/>' > "$T/root/20/info.xml"; echo x > "$T/root/20/filelist-19.txt"
+echo '<snapshot/>' > "$T/root/21/info.xml"; echo data > "$T/root/21/notes.txt"
+echo '<snapshot/>' > "$T/root/10/info.xml"
+rid=$(submit_leftover 20,21,10,99); run_host
+expect "$rid" '{"status":"partial","deleted":["20"],"onlyCopy":[],"refused":{"10":"holds a snapshot","21":"unexpected entries: notes.txt","99":"no such folder"},"gone":["root/20"],"kept":["root/21/notes.txt","root/10/snapshot","root/10/info.xml"]}'
+test ! -s "$T/deletes.log"
+
+# 13. A leftover request for the backup side is set aside as .invalid.
+fixture
+bad="$T/requests/22222222-2222-3333-4444-555555555555.json"
+mkdir -p "$T/requests" "$T/root/20"; echo '<snapshot/>' > "$T/root/20/info.xml"
+printf '{"requestId":"22222222-2222-3333-4444-555555555555","kind":"leftover","config":"root","side":"backup","ids":["20"]}' > "$bad"
+run_host
+test -e "$bad.invalid"
+test -e "$T/root/20/info.xml"
+
 echo "delete-requests: all cases passed"

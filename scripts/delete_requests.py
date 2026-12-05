@@ -13,6 +13,13 @@ A snapshot is refused when:
   - a newer snapshot on that disk is built on it and is not deleted in the same batch;
   - it has no copy on the other disk, unless the request sets confirmOnlyCopy.
 
+A request with "kind": "leftover" removes leftover folders instead: a numbered
+folder in a local snapper config that holds no snapshot any more, only snapper's
+metadata (info.xml, filelist-*.txt). It happens when a delete stopped partway. The
+folder is removed only if it is a plain folder (not a subvolume, not a link) and
+holds nothing but those files. Leftover requests touch the local disk only, so
+they do not need the backup disk.
+
 Usage: sudo python3 scripts/delete_requests.py [--delete-dir DIR]
 
 --test exists for the tests only: it skips the root and mount checks so the tests
@@ -31,6 +38,9 @@ import sys
 CONFIG_NAMES = ("root", "home", "src")
 BATCH_MAX = 50
 ID_RE = re.compile(r"^[0-9]+$")
+# The only files a leftover folder may hold: snapper's metadata, never data.
+LEFTOVER_FILE_RE = re.compile(r"^(info\.xml|filelist-[0-9]+\.txt)$")
+BTRFS_SUBVOLUME_ROOT_INODE = 256
 REQUEST_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 FIELD = re.compile(r"^\s*(UUID|Parent UUID):\s*(\S+)")
 ROW = re.compile(r"^ID \d+ .*?parent_uuid (\S+)\s+received_uuid (\S+)\s+uuid (\S+)\s+path (.+)$")
@@ -167,13 +177,20 @@ def load_request(path, name, backup_disk):
         raise ValueError("requestId does not match the file name")
     if req.get("config") not in CONFIG_NAMES:
         raise ValueError("unknown config")
+    kind = req.get("kind", "snapshots")
+    if kind not in ("snapshots", "leftover"):
+        raise ValueError("kind must be snapshots or leftover")
     if req.get("side") not in ("source", "backup"):
         raise ValueError("side must be source or backup")
+    if kind == "leftover" and req["side"] != "source":
+        raise ValueError("leftover folders exist only on the local disk (side source)")
     ids = req.get("ids")
     if (not isinstance(ids, list) or not 1 <= len(ids) <= BATCH_MAX
             or not all(isinstance(i, str) and ID_RE.match(i) for i in ids)
             or len(set(ids)) != len(ids)):
         raise ValueError(f"ids must be 1 to {BATCH_MAX} unique snapshot numbers")
+    if kind == "leftover":
+        return req  # local disk only: no backup path, no only-copy confirmation
     disk = req.get("path")
     if not isinstance(disk, str) or not os.path.isabs(disk):
         raise ValueError("path must be an absolute backup disk path")
@@ -194,8 +211,57 @@ def disk_has_expected_uuid(disk):
     return found.returncode == 0 and found.stdout.strip() == EXPECTED_FS_UUID
 
 
+def leftover_problem(folder):
+    """Why folder is not a removable leftover, or None when it is one."""
+    if not os.path.lexists(folder):
+        return "no such folder"
+    if os.path.islink(folder) or not os.path.isdir(folder):
+        return "not a plain folder"
+    if os.lstat(folder).st_ino == BTRFS_SUBVOLUME_ROOT_INODE:
+        return "is a subvolume, not a leftover folder"
+    entries = os.listdir(folder)
+    if "snapshot" in entries:
+        return "holds a snapshot; not a leftover"
+    unexpected = sorted(e for e in entries
+                        if not LEFTOVER_FILE_RE.match(e) or not os.path.isfile(os.path.join(folder, e))
+                        or os.path.islink(os.path.join(folder, e)))
+    if unexpected:
+        return f"holds unexpected entries: {', '.join(unexpected[:5])}"
+    return None
+
+
+def run_leftover(req, ctx):
+    """Removes leftover folders of one local config. Returns the result document."""
+    config = req["config"]
+    base = ctx.local_base[config]
+    deleted, refused = [], []
+    for sid in sorted(req["ids"], key=numeric_key):
+        folder = os.path.join(base, sid)
+        # The folder must sit directly in the config's snapshot folder, by real path.
+        if os.path.realpath(os.path.dirname(folder)) != os.path.realpath(base):
+            refused.append({"id": sid, "reason": "not inside the snapshot folder"})
+            continue
+        problem = leftover_problem(folder)
+        if problem:
+            refused.append({"id": sid, "reason": problem})
+            continue
+        try:
+            for entry in os.listdir(folder):
+                os.unlink(os.path.join(folder, entry))
+            os.rmdir(folder)  # fails, and keeps the folder, if anything appeared in it meanwhile
+            deleted.append(sid)
+        except OSError as error:
+            refused.append({"id": sid, "reason": f"could not remove: {error}"})
+    status = "partial" if deleted and refused else "done" if deleted else "refused"
+    return {"requestId": req["requestId"], "config": config, "side": "source", "kind": "leftover",
+            "path": req.get("path"), "status": status, "deleted": deleted, "refused": refused,
+            "onlyCopy": [], "finishedAt": now_iso()}
+
+
 def run_request(req, ctx):
     """Checks one request from btrfs and deletes what passes. Returns the result document."""
+    if req.get("kind") == "leftover":
+        return run_leftover(req, ctx)
     config, side, disk = req["config"], req["side"], req["path"]
     base = {
         "requestId": req["requestId"],
@@ -305,7 +371,7 @@ def main():
         except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
             detail = getattr(error, "stderr", "") or str(error)
             result = {"requestId": req["requestId"], "config": req["config"], "side": req["side"],
-                      "path": req["path"], "status": "failed", "deleted": [], "refused": [],
+                      "path": req.get("path"), "status": "failed", "deleted": [], "refused": [],
                       "onlyCopy": [], "error": detail.strip(), "finishedAt": now_iso()}
         write_json_atomic(os.path.join(results_dir, f"{req['requestId']}.json"), result)
         os.unlink(path)

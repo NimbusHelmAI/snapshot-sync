@@ -9,6 +9,10 @@
  * only after the user ticks the confirmation. Submitting queues the batch for the
  * host, which checks it again from btrfs before it deletes anything; the dialog
  * then polls for the host's result.
+ *
+ * With kind 'leftover' it removes local leftover folders instead: numbered
+ * folders whose snapshot is gone and only snapper's info.xml remains. Nothing
+ * with data in it is removed; the host checks each folder again first.
  */
 
 import React, { useEffect, useRef, useState } from 'react';
@@ -18,6 +22,7 @@ import {
   loadDeleteResult,
   type DeletePlan,
   type DeleteResult,
+  type DeleteKind,
   type DeleteSide,
 } from '../utils/snapshotApi';
 import styles from './DeleteDialog.module.css';
@@ -32,6 +37,8 @@ export interface DeleteDialogProps {
   diskPath: string;
   config: string;
   ids: string[];
+  /** 'leftover' removes leftover folders (local disk only) instead of snapshots. */
+  kind?: DeleteKind;
   onClose: () => void;
   /** Called once with the host's result, so the caller can reload and deselect. */
   onDone: (result: DeleteResult) => void;
@@ -45,9 +52,11 @@ export const DeleteDialog: React.FC<DeleteDialogProps> = ({
   diskPath,
   config,
   ids,
+  kind = 'snapshots',
   onClose,
   onDone,
 }) => {
+  const leftover = kind === 'leftover';
   const [plan, setPlan] = useState<DeletePlan | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
   const [confirmOnlyCopy, setConfirmOnlyCopy] = useState(false);
@@ -65,7 +74,7 @@ export const DeleteDialog: React.FC<DeleteDialogProps> = ({
   // Preview the batch once, when the dialog opens.
   useEffect(() => {
     let alive = true;
-    previewDelete(side, config, ids, diskPath)
+    previewDelete(side, config, ids, diskPath, kind)
       .then((p) => {
         if (alive) setPlan(p);
       })
@@ -172,7 +181,7 @@ export const DeleteDialog: React.FC<DeleteDialogProps> = ({
     setSubmitError(null);
     try {
       // Submit exactly the batch the preview showed.
-      const id = await requestDelete(side, config, plan.allowed, diskPath, confirmOnlyCopy);
+      const id = await requestDelete(side, config, plan.allowed, diskPath, confirmOnlyCopy, kind);
       setRequestId(id);
     } catch (error) {
       // A 409 here means the snapshots changed since the preview.
@@ -192,7 +201,7 @@ export const DeleteDialog: React.FC<DeleteDialogProps> = ({
       >
         <div className={styles.header}>
           <h2 id="delete-dialog-title">
-            Delete from {diskName}: {diskLabel}
+            {leftover ? `Remove leftover folder from ${diskName}` : `Delete from ${diskName}: ${diskLabel}`}
           </h2>
           <button className={styles.close} onClick={onClose} aria-label="Close" disabled={submitting}>
             ×
@@ -200,10 +209,18 @@ export const DeleteDialog: React.FC<DeleteDialogProps> = ({
         </div>
 
         <div className={styles.body}>
-          <p className={styles.note}>
-            Config <strong>{config}</strong>, {ids.length} selected snapshot{ids.length === 1 ? '' : 's'}.
-            Snapshots are deleted on the {diskName}. The {otherName} is not changed.
-          </p>
+          {leftover ? (
+            <p className={styles.note}>
+              Config <strong>{config}</strong>. These folders hold no snapshot any more, only snapper's
+              metadata (info.xml), usually left by a delete that stopped partway. Removing them frees no
+              space and touches no data; it only cleans up the list. The backup disk is not changed.
+            </p>
+          ) : (
+            <p className={styles.note}>
+              Config <strong>{config}</strong>, {ids.length} selected snapshot{ids.length === 1 ? '' : 's'}.
+              Snapshots are deleted on the {diskName}. The {otherName} is not changed.
+            </p>
+          )}
 
           {!plan && !planError && <p>Checking the selection…</p>}
 
@@ -213,7 +230,7 @@ export const DeleteDialog: React.FC<DeleteDialogProps> = ({
             <>
               {plan.allowed.length > 0 ? (
                 <section>
-                  <h3>Will delete ({plan.allowed.length})</h3>
+                  <h3>{leftover ? 'Will remove' : 'Will delete'} ({plan.allowed.length})</h3>
                   <p className={styles.ids}>{plan.allowed.join(', ')}</p>
                 </section>
               ) : (
@@ -287,7 +304,7 @@ export const DeleteDialog: React.FC<DeleteDialogProps> = ({
           </button>
           {!result && (
             <button className={styles.primary} onClick={submit} disabled={!canSubmit}>
-              {plan ? `Delete ${plan.allowed.length}` : 'Delete'}
+              {leftover ? 'Remove' : plan ? `Delete ${plan.allowed.length}` : 'Delete'}
             </button>
           )}
         </div>

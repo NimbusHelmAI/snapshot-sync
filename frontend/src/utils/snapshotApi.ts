@@ -233,9 +233,14 @@ export interface DeleteResult {
   deleted: string[];
   refused: { id: string; reason: string }[];
   onlyCopy: string[];
+  /** 'leftover' when the request removed leftover folders instead of snapshots. */
+  kind?: DeleteKind;
   error?: string;
   finishedAt: string | null;
 }
+
+/** What a delete removes: snapshots, or local leftover folders whose snapshot is gone. */
+export type DeleteKind = 'snapshots' | 'leftover';
 
 /** Body of a delete request. dryRun previews the plan and queues nothing. */
 interface DeleteBody {
@@ -245,6 +250,7 @@ interface DeleteBody {
   path: string;
   confirmOnlyCopy: boolean;
   dryRun?: boolean;
+  kind?: DeleteKind;
 }
 
 async function postDelete(body: DeleteBody): Promise<Response> {
@@ -263,7 +269,8 @@ export async function previewDelete(
   side: DeleteSide,
   configName: string,
   ids: string[],
-  path: string
+  path: string,
+  kind: DeleteKind = 'snapshots'
 ): Promise<DeletePlan> {
   // confirmOnlyCopy is true so the preview shows the most that could go; the
   // dialog only lets the user submit when it has confirmed the only copies.
@@ -274,6 +281,7 @@ export async function previewDelete(
     path,
     confirmOnlyCopy: true,
     dryRun: true,
+    kind,
   });
   await throwIfNotOk(response, 'Could not check the delete');
   return response.json();
@@ -288,7 +296,8 @@ export async function requestDelete(
   configName: string,
   ids: string[],
   path: string,
-  confirmOnlyCopy: boolean
+  confirmOnlyCopy: boolean,
+  kind: DeleteKind = 'snapshots'
 ): Promise<string> {
   const response = await postDelete({
     config: configName,
@@ -296,6 +305,7 @@ export async function requestDelete(
     ids,
     path,
     confirmOnlyCopy,
+    kind,
   });
   await throwIfNotOk(response, 'Could not queue the delete');
   const data = await response.json();

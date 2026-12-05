@@ -18,7 +18,7 @@ import type { MenuItem } from './SnapshotActionMenu';
 import { chainOf } from '../utils/snapshotChains';
 import { DeleteDialog } from './DeleteDialog';
 import { SyncDialog } from './SyncDialog';
-import type { DeleteResult, DeleteSide, SyncResult } from '../utils/snapshotApi';
+import type { DeleteKind, DeleteResult, DeleteSide, SyncResult } from '../utils/snapshotApi';
 
 /** Shown on Restore and on ←, which are still inert (NHA-93 covers only local → backup). */
 const SYNC_DISABLED_HINT =
@@ -97,7 +97,12 @@ interface DeleteTarget {
   diskPath: string;
   config: string;
   ids: string[];
+  /** 'leftover' removes local folders whose snapshot is gone. */
+  kind?: DeleteKind;
 }
+
+/** How often the open snapshot lists are re-read, to catch snapper's own changes. */
+const LIST_REFRESH_MS = 60_000;
 
 /** The open row menu: which snapshot it is for, and where to draw it. */
 interface SnapshotMenu {
@@ -147,6 +152,9 @@ export const SnapshotComparison: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [expandedConfigs, setExpandedConfigs] = useState<Set<string>>(new Set());
   const [loadedSnapshots, setLoadedSnapshots] = useState<Record<string, any[]>>({});
+  // The latest lists, for the periodic refresh to compare against without re-arming its timer.
+  const loadedRef = useRef(loadedSnapshots);
+  loadedRef.current = loadedSnapshots;
   const [selectedSnapshots, setSelectedSnapshots] = useState<Set<string>>(new Set());
   const [selectedConfigLeft, setSelectedConfigLeft] = useState<string | null>(null);
   const [selectedConfigRight, setSelectedConfigRight] = useState<string | null>(null);
@@ -396,10 +404,48 @@ export const SnapshotComparison: React.FC = () => {
 
   /** After a delete: drop the deleted ids from the selection and reload the lists. */
   const handleDeleteDone = (result: DeleteResult) => {
-    deselectSnapshots(result.path, result.config, result.deleted);
-    reloadSnapshots(result.path, result.config);
+    // A leftover removal is local only; its result carries no disk path.
+    const diskPath = result.kind === 'leftover' ? deleteTarget?.diskPath : result.path;
+    if (!diskPath) return;
+    deselectSnapshots(diskPath, result.config, result.deleted);
+    reloadSnapshots(diskPath, result.config);
     refreshConfigs();
   };
+
+  // Re-read the open lists now and then. Snapper adds and removes snapshots on its
+  // own schedule, and snapshots can be deleted from a terminal; without this the
+  // page shows them until a reload, and a sync of a removed one is refused.
+  // A selection whose snapshot is gone (or is a leftover) is dropped.
+  useEffect(() => {
+    const timer = setInterval(async () => {
+      for (const key of expandedConfigs) {
+        const sep = key.lastIndexOf(KEY_SEP);
+        const diskPath = key.slice(0, sep);
+        const configName = key.slice(sep + 1);
+        let fresh: any[];
+        try {
+          fresh = await loadSnapshots(configName, diskPath);
+        } catch {
+          continue; // the next round tries again; a passing error is not worth a banner
+        }
+        const signature = (list: any[]) => list.map((sn) => `${sn.id}${sn.ghost ? 'g' : ''}`).join(',');
+        if (signature(loadedRef.current[key] ?? []) === signature(fresh)) continue;
+        setLoadedSnapshots((prev) => ({ ...prev, [key]: fresh }));
+        setParentLinks((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+        const keep = new Set(fresh.filter((sn) => !sn.ghost).map((sn) => snapshotKey(diskPath, configName, sn.id)));
+        const prefix = key + KEY_SEP;
+        setSelectedSnapshots((prev) => {
+          const next = new Set([...prev].filter((k) => !k.startsWith(prefix) || keep.has(k)));
+          return next.size === prev.size ? prev : next;
+        });
+      }
+    }, LIST_REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [expandedConfigs]);
 
   const toggleSnapshot = (diskPath: string, configName: string, snapshotId: string) => {
     const key = snapshotKey(diskPath, configName, snapshotId);
@@ -445,7 +491,9 @@ export const SnapshotComparison: React.FC = () => {
     if (activeSync) return 'A sync is already running; wait for it to finish';
     const configs = Object.keys(localSelection());
     if (configs.length === 0) return 'Select local snapshots to send to the backup disk';
-    if (configs.length > 1) return 'Select snapshots of one config at a time';
+    if (configs.length > 1) {
+      return `Selected in ${configs.join(' and ')}: sync one config at a time (Clear the others)`;
+    }
     return null;
   };
 
@@ -849,6 +897,7 @@ export const SnapshotComparison: React.FC = () => {
           diskPath={deleteTarget.diskPath}
           config={deleteTarget.config}
           ids={deleteTarget.ids}
+          kind={deleteTarget.kind}
           onClose={() => setDeleteTarget(null)}
           onDone={handleDeleteDone}
         />
@@ -860,12 +909,42 @@ export const SnapshotComparison: React.FC = () => {
           requestId={syncTarget.requestId}
           backupLabel={syncTarget.backupLabel}
           backupPath={syncTarget.backupPath}
+          onDeselect={(ids) => localDisk && syncTarget.config && deselectSnapshots(localDisk.path, syncTarget.config, ids)}
           onClose={() => setSyncTarget(null)}
           onDone={handleSyncDone}
         />
       )}
       {menu && (() => {
         const links = parentLinks[configKey(menu.diskPath, menu.config)];
+        const row = (loadedSnapshots[configKey(menu.diskPath, menu.config)] ?? []).find(
+          (sn: any) => sn.id === menu.snapshotId
+        );
+        if (row?.ghost) {
+          // A leftover folder holds no snapshot: removing it is the only action.
+          const disk = menu.diskPath === left.path ? left : right;
+          return (
+            <SnapshotActionMenu
+              x={menu.x}
+              y={menu.y}
+              heading={`👻 ${menu.snapshotId} (leftover)`}
+              items={[
+                {
+                  label: 'Remove leftover folder…',
+                  onSelect: () =>
+                    setDeleteTarget({
+                      side: 'source',
+                      diskLabel: disk.label,
+                      diskPath: menu.diskPath,
+                      config: menu.config,
+                      ids: [menu.snapshotId],
+                      kind: 'leftover',
+                    }),
+                },
+              ]}
+              onClose={() => setMenu(null)}
+            />
+          );
+        }
         const items: MenuItem[] = [
           {
             label: 'Browse',

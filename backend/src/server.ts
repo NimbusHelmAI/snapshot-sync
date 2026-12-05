@@ -233,6 +233,27 @@ function listSnapshotIds(configPath: string, subvolumesOnly = false): string[] |
   }
 }
 
+/**
+ * True when a local snapper folder is a leftover: a numbered folder whose
+ * snapshot is gone, so it holds only snapper's metadata (info.xml). A delete that
+ * stopped partway leaves these. null when the folder cannot be read.
+ */
+function isLeftoverFolder(dir: string): boolean | null {
+  try {
+    const entries = listDirEntries(dir);
+    return entries === null ? null : !entries.includes('snapshot');
+  } catch {
+    return null;
+  }
+}
+
+/** The leftover folders of one local config, by id. */
+function localLeftoverIds(config: string): Set<string> {
+  const dir = localConfigDir(config);
+  const ids = listSnapshotIds(dir) ?? [];
+  return new Set(ids.filter((id) => isLeftoverFolder(path.join(dir, id)) === true));
+}
+
 app.use((req: Request, res: Response, next) => {
   // req.hostname is the Host header with the port stripped.
   if (!ALLOWED_HOSTNAMES.has(req.hostname)) {
@@ -277,6 +298,7 @@ app.get('/api/snapshots', (req: Request, res: Response) => {
       }
       
       const snapshots: any[] = [];
+      const leftovers: string[] = [];
       let entries: string[];
       let unreadableDates = 0;
       let firstDateError = '';
@@ -322,11 +344,23 @@ app.get('/api/snapshots', (req: Request, res: Response) => {
             if (stat.isDirectory()) {
               snapshots.push({ id: entry, config, date });
             }
+          } else if (isLeftoverFolder(snapshotPath) === true) {
+            // Listed so the UI can show it and offer to remove it, but marked: it
+            // holds no snapshot, so it can never be synced or browsed.
+            leftovers.push(entry);
+            snapshots.push({ id: entry, config, date, ghost: true });
           } else {
             snapshots.push({ id: entry, config, date });
           }
         } catch (e) {}
       });
+
+      if (leftovers.length > 0) {
+        console.warn(
+          `Leftover folders without a snapshot in ${configPath}: ${leftovers.join(', ')} ` +
+            '(remove them from the UI: ⋯ → Remove leftover folder)'
+        );
+      }
 
       if (unreadableDates > 0) {
         console.error(
@@ -536,6 +570,20 @@ app.get('/api/backup-delete-check/:config/:id', (req: Request, res: Response) =>
 const DELETE_BATCH_MAX = 50;
 const REQUEST_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+/** Writes one delete request for the host (tmp, then rename) and returns its id. */
+function queueDeleteRequest(fields: Record<string, unknown>): string {
+  const requestId = randomUUID();
+  const requestsDir = path.join(DELETE_DIR, 'requests');
+  const file = path.join(requestsDir, `${requestId}.json`);
+  fs.mkdirSync(requestsDir, { recursive: true });
+  fs.writeFileSync(
+    `${file}.tmp`,
+    JSON.stringify({ requestId, ...fields, requestedAt: new Date().toISOString() }),
+  );
+  fs.renameSync(`${file}.tmp`, file);
+  return requestId;
+}
+
 app.post('/api/delete-requests', (req: Request, res: Response) => {
   const body = (req.body ?? {}) as {
     config?: unknown;
@@ -544,6 +592,7 @@ app.post('/api/delete-requests', (req: Request, res: Response) => {
     side?: unknown;
     confirmOnlyCopy?: unknown;
     dryRun?: unknown;
+    kind?: unknown;
   };
   const config = body.config;
   if (typeof config !== 'string' || !(CONFIG_NAMES as readonly string[]).includes(config)) {
@@ -561,6 +610,30 @@ app.post('/api/delete-requests', (req: Request, res: Response) => {
   const batch = ids as string[];
   if (new Set(batch).size !== batch.length) {
     return res.status(400).json({ error: 'Duplicate snapshot ids' });
+  }
+  // kind 'leftover': remove local folders whose snapshot is gone. Local disk only,
+  // so neither the backup disk nor the links export is needed. The host checks
+  // every folder again before it removes anything.
+  if (body.kind === 'leftover') {
+    if (!DELETE_DIR) return res.status(503).json({ error: 'DELETE_DIR must be set' });
+    const leftovers = localLeftoverIds(config);
+    const refusedLeftovers = batch
+      .filter((id) => !leftovers.has(id))
+      .map((id) => ({ id, reason: 'not a leftover folder (it holds a snapshot, or does not exist)' }));
+    const allowedLeftovers = batch.filter((id) => leftovers.has(id));
+    if (body.dryRun === true) {
+      return res.json({ side: 'source', allowed: allowedLeftovers, refused: refusedLeftovers, onlyCopy: [] });
+    }
+    if (refusedLeftovers.length > 0) {
+      return res.status(409).json({ error: 'Some folders are not leftovers', refused: refusedLeftovers });
+    }
+    try {
+      return res.status(202).json({
+        requestId: queueDeleteRequest({ kind: 'leftover', config, side: 'source', ids: batch }),
+      });
+    } catch (error) {
+      return res.status(500).json({ error: describeError(error) });
+    }
   }
   const queryPath = typeof body.path === 'string' ? body.path : '';
   if (!queryPath || !isBackupPath(queryPath)) {
@@ -748,10 +821,12 @@ app.post('/api/sync-requests', (req: Request, res: Response) => {
   // Oldest first, so each snapshot can be sent as an incremental off the one before it.
   const ordered = [...batch].sort((a, b) => Number(a) - Number(b));
   const localIds = new Set(listSnapshotIds(localConfigDir(config)) ?? []);
+  const leftovers = localLeftoverIds(config);
   const backupDir = backupConfigDir(queryPath, config);
   const refused: { id: string; reason: string }[] = [];
   for (const id of ordered) {
     if (!localIds.has(id)) refused.push({ id, reason: 'not on the local disk' });
+    else if (leftovers.has(id)) refused.push({ id, reason: 'leftover folder: the snapshot inside is gone' });
     else if (existsSync(path.join(backupDir, id))) refused.push({ id, reason: 'already on the backup disk' });
   }
   const refusedIds = new Set(refused.map((r) => r.id));

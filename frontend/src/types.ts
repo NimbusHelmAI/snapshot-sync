@@ -25,6 +25,11 @@ export interface Snapshot {
   type?: 'full' | 'daily' | 'weekly' | 'monthly' | 'yearly';
   /** Exclusive size in bytes; absent when it could not be measured. */
   size?: number;
+  /**
+   * A local leftover: the numbered folder and its info.xml are there, but the
+   * snapshot inside is gone. It cannot be synced or browsed, only removed.
+   */
+  ghost?: boolean;
 }
 
 export type BrowseItemType = 'directory' | 'file' | 'symlink' | 'other';

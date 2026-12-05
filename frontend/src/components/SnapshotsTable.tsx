@@ -111,13 +111,15 @@ export const SnapshotsTable: React.FC<SnapshotsTableProps> = ({
     }
   };
 
-  const allSelected = snapshots.length > 0 && snapshots.every(s => selectedIds.has(s.id));
+  // Leftover folders hold no snapshot, so they are never selected.
+  const selectable = snapshots.filter(s => !s.ghost);
+  const allSelected = selectable.length > 0 && selectable.every(s => selectedIds.has(s.id));
 
   const handleSelectAll = () => {
     if (allSelected) {
-      snapshots.forEach(s => onSelectChange(s.id, false));
+      selectable.forEach(s => onSelectChange(s.id, false));
     } else {
-      snapshots.forEach(s => onSelectChange(s.id, true));
+      selectable.forEach(s => onSelectChange(s.id, true));
     }
   };
 
@@ -208,10 +210,11 @@ export const SnapshotsTable: React.FC<SnapshotsTableProps> = ({
                 return (
                   <tr
                     key={snapshot.id}
-                    className={`${styles.row} ${isSelected ? styles.rowSelected : ''}`}
+                    className={`${styles.row} ${isSelected ? styles.rowSelected : ''} ${snapshot.ghost ? styles.rowGhost : ''}`}
                     onClick={(e) => {
                       // Buttons and the checkbox handle their own clicks.
                       if ((e.target as HTMLElement).closest('button, input')) return;
+                      if (snapshot.ghost) return;
                       onSelectChange(snapshot.id, !isSelected);
                     }}
                     onContextMenu={(e) => {
@@ -222,13 +225,23 @@ export const SnapshotsTable: React.FC<SnapshotsTableProps> = ({
                     <td className={styles.checkboxCol}>
                       <input
                         type="checkbox"
-                        checked={isSelected}
+                        checked={isSelected && !snapshot.ghost}
+                        disabled={snapshot.ghost}
+                        title={snapshot.ghost ? 'Leftover folder: nothing to select' : undefined}
                         onChange={(e) => onSelectChange(snapshot.id, e.target.checked)}
                         onClick={(e) => e.stopPropagation()}
                       />
                     </td>
                     <td className={styles.idCol}>
                       <code className={styles.snapshotId}>{snapshot.id}</code>
+                      {snapshot.ghost && (
+                        <span
+                          className={styles.ghostTag}
+                          title="Leftover folder: the snapshot is gone and only snapper's info.xml remains. Remove it with ⋯ → Remove leftover folder."
+                        >
+                          👻 leftover
+                        </span>
+                      )}
                     </td>
                     <td className={styles.dateCol}>
                       {snapshot.date || '—'}
