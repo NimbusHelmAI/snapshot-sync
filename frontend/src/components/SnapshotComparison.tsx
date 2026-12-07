@@ -94,7 +94,13 @@ interface DiskSide {
 interface DeleteTarget {
   side: DeleteSide;
   diskLabel: string;
+  /**
+   * The backup disk the check compares against. The API always takes the backup
+   * disk's path; `side` says which disk the snapshots are deleted from.
+   */
   diskPath: string;
+  /** The disk whose list shows the snapshots: deselected and re-read after the delete. */
+  listPath: string;
   config: string;
   ids: string[];
   /** 'leftover' removes local folders whose snapshot is gone. */
@@ -367,10 +373,14 @@ export const SnapshotComparison: React.FC = () => {
 
   /** Opens the delete dialog for the selected snapshots of one config on one disk. */
   const openDelete = (disk: DiskSide, configName: string, ids: string[]) => {
+    const local = disk.type === 'local';
     setDeleteTarget({
-      side: disk.type === 'local' ? 'source' : 'backup',
+      side: local ? 'source' : 'backup',
       diskLabel: disk.label,
-      diskPath: disk.path,
+      // A local delete is checked against the backup disk shown on the other side
+      // (empty when none is shown; the dialog then says so).
+      diskPath: local ? backupDisk?.path ?? '' : disk.path,
+      listPath: disk.path,
       config: configName,
       ids,
     });
@@ -404,8 +414,9 @@ export const SnapshotComparison: React.FC = () => {
 
   /** After a delete: drop the deleted ids from the selection and reload the lists. */
   const handleDeleteDone = (result: DeleteResult) => {
-    // A leftover removal is local only; its result carries no disk path.
-    const diskPath = result.kind === 'leftover' ? deleteTarget?.diskPath : result.path;
+    // Refresh the list the snapshots were picked from (for a local delete that is not
+    // result.path, which is the backup disk the check compared against).
+    const diskPath = deleteTarget?.listPath ?? result.path;
     if (!diskPath) return;
     deselectSnapshots(diskPath, result.config, result.deleted);
     reloadSnapshots(diskPath, result.config);
@@ -900,6 +911,15 @@ export const SnapshotComparison: React.FC = () => {
           kind={deleteTarget.kind}
           onClose={() => setDeleteTarget(null)}
           onDone={handleDeleteDone}
+          onSyncFirst={
+            deleteTarget.side === 'source' && deleteTarget.kind !== 'leftover'
+              ? (id) => {
+                  const cfg = deleteTarget.config;
+                  setDeleteTarget(null);
+                  openSync(cfg, [id]);
+                }
+              : undefined
+          }
         />
       )}
       {syncTarget && (
@@ -935,6 +955,7 @@ export const SnapshotComparison: React.FC = () => {
                       side: 'source',
                       diskLabel: disk.label,
                       diskPath: menu.diskPath,
+                      listPath: menu.diskPath,
                       config: menu.config,
                       ids: [menu.snapshotId],
                       kind: 'leftover',
@@ -1092,15 +1113,18 @@ const DiskPanel: React.FC<DiskPanelProps> = ({
                     <button className={styles.actionBtn} onClick={() => onClearSelection(disk.path, cfg.name)}>
                       Clear
                     </button>
-                    {disk.type !== 'local' && (
-                      <button
-                        className={styles.actionBtn}
-                        onClick={() => onDelete(disk, cfg.name, selectedIds)}
-                        title="Delete the selected snapshots from this disk"
-                      >
-                        Delete…
-                      </button>
-                    )}
+                    <button
+                      className={styles.actionBtn}
+                      onClick={() => onDelete(disk, cfg.name, selectedIds)}
+                      title={
+                        disk.type === 'local'
+                          ? 'Delete the selected snapshots from this disk (with snapper). Checked first: ' +
+                            'a snapshot with no backup, or the one the next sync builds on, needs your confirmation.'
+                          : 'Delete the selected snapshots from this disk'
+                      }
+                    >
+                      Delete…
+                    </button>
                     {disk.type === 'local' && onSync && (
                       <button
                         className={styles.actionBtn}

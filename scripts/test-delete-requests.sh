@@ -33,6 +33,17 @@ echo "unexpected: $*" >&2; exit 2
 SH
 chmod +x "$T/btrfs"
 
+# Fake snapper: "-c <config> delete <id>" logs the call and removes the numbered
+# folder (snapshot and info.xml together), as snapper does.
+cat > "$T/snapper" <<'SH'
+#!/usr/bin/env bash
+set -eu
+[ "$1" = "-c" ] && [ "$3" = "delete" ] || { echo "unexpected: $*" >&2; exit 2; }
+echo "snapper -c $2 delete $4" >> "$FAKE_LOG"
+rm -rf "$FAKE_ROOT/$4"
+SH
+chmod +x "$T/snapper"
+
 # Adds one local snapshot: <id> <uuid> <parent-uuid or ->.
 local_snap() {
   local dir="$T/root/$1/snapshot"
@@ -68,15 +79,18 @@ fixture() {
   : > "$T/deletes.log"
 }
 
-# Writes one request file and prints its id: submit <side> <comma-ids> <confirm true|false>.
+# Writes one request file and prints its id:
+# submit <side> <comma-ids> <confirmOnlyCopy true|false> [confirmBase true|false].
 submit() {
-  python3 - "$T" "$1" "$2" "$3" <<'PY'
+  python3 - "$T" "$1" "$2" "$3" "${4:-}" <<'PY'
 import json, os, sys, uuid
-t, side, ids, confirm = sys.argv[1:]
+t, side, ids, confirm, confirm_base = sys.argv[1:]
 rid = str(uuid.uuid4())
 req = {"requestId": rid, "config": "root", "side": side, "ids": ids.split(","),
        "confirmOnlyCopy": confirm == "true", "path": os.path.join(t, "disk"),
        "requestedAt": "2026-11-03T00:00:00Z"}
+if confirm_base:
+    req["confirmBase"] = confirm_base == "true"
 os.makedirs(os.path.join(t, "requests"), exist_ok=True)
 with open(os.path.join(t, "requests", rid + ".json"), "w", encoding="utf-8") as f:
     json.dump(req, f)
@@ -86,9 +100,10 @@ PY
 
 # Runs the host script once over every queued request.
 run_host() {
-  BTRFS_BIN="$T/btrfs" FAKE_LIST="$T/list.txt" FAKE_SHOW="$T/show" FAKE_LOG="$T/deletes.log" \
+  BTRFS_BIN="$T/btrfs" SNAPPER_BIN="$T/snapper" FAKE_ROOT="$T/root" \
+  FAKE_LIST="$T/list.txt" FAKE_SHOW="$T/show" FAKE_LOG="$T/deletes.log" \
   ROOT_SNAPSHOTS="$T/root" HOME_SNAPSHOTS="$T/none" SRC_SNAPSHOTS="$T/nosrc" \
-  BACKUP_DISK="$T/disk" \
+  BACKUP_DISK="$T/disk" LINKS_EXPORT_CMD="${LINKS_EXPORT_CMD:-}" \
     python3 "$ROOT/scripts/delete_requests.py" --test --delete-dir "$T" >/dev/null || true
 }
 # The host exits 1 when it sets a request aside; the checks below decide pass or fail.
@@ -213,5 +228,49 @@ printf '{"requestId":"22222222-2222-3333-4444-555555555555","kind":"leftover","c
 run_host
 test -e "$bad.invalid"
 test -e "$T/root/20/info.xml"
+
+# 14. Source [13] is the next sync's incremental parent (.last_synced_snapshot): refused.
+fixture
+echo "/.snapshots/13/snapshot" > "$T/disk/snapshots/root/.last_synced_snapshot"
+rid=$(submit source 13 false); run_host
+expect "$rid" '{"status":"refused","deleted":[],"onlyCopy":[],"refused":{"13":"makes the next sync a full send; confirm to delete it"},"gone":[],"kept":["root/13/snapshot"]}'
+test ! -s "$T/deletes.log"
+python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r["incrementalBase"]=="13", r' "$T/results/$rid.json"
+
+# 15. Same, confirmed: deleted through snapper, which removes the whole folder (no leftover).
+fixture
+echo "/.snapshots/13/snapshot" > "$T/disk/snapshots/root/.last_synced_snapshot"
+echo '<snapshot/>' > "$T/root/13/info.xml"
+rid=$(submit source 13 false true); run_host
+expect "$rid" '{"status":"done","deleted":["13"],"onlyCopy":[],"refused":{},"gone":["root/13"],"kept":[]}'
+test "$(cat "$T/deletes.log")" = "snapper -c root delete 13"
+
+# 16. The base guard is for the local disk only: deleting backup copies ignores it.
+fixture
+echo "/.snapshots/13/snapshot" > "$T/disk/snapshots/root/.last_synced_snapshot"
+rid=$(submit backup 104 true); run_host
+expect "$rid" '{"status":"done","deleted":["104"],"onlyCopy":["104"],"refused":{},"gone":["disk/snapshots/root/104"],"kept":["root/13/snapshot"]}'
+
+# 17. A confirmBase that is not true/false makes the request invalid.
+fixture
+bad="$T/requests/33333333-2222-3333-4444-555555555555.json"
+mkdir -p "$T/requests"
+printf '{"requestId":"33333333-2222-3333-4444-555555555555","config":"root","side":"source","ids":["13"],"confirmOnlyCopy":false,"confirmBase":"yes","path":"%s"}' "$T/disk" > "$bad"
+run_host
+test -e "$bad.invalid"
+test -e "$T/root/13/snapshot"
+
+# 18. A delete that removed something re-exports the disk lists; a refused one does not.
+fixture
+printf '#!/usr/bin/env bash\necho exported >> "%s/exports.log"\n' "$T" > "$T/fake-export"; chmod +x "$T/fake-export"
+rm -f "$T/exports.log"
+rid=$(submit source 13 false); LINKS_EXPORT_CMD="$T/fake-export" run_host
+test "$(cat "$T/exports.log" 2>/dev/null)" = "exported"
+fixture
+printf '#!/usr/bin/env bash\necho exported >> "%s/exports.log"\n' "$T" > "$T/fake-export"; chmod +x "$T/fake-export"
+rm -f "$T/exports.log"
+rid=$(submit source 14 false); LINKS_EXPORT_CMD="$T/fake-export" run_host
+python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r["status"]=="refused", r' "$T/results/$rid.json"
+test ! -e "$T/exports.log"
 
 echo "delete-requests: all cases passed"

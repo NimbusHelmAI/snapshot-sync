@@ -33,6 +33,7 @@ import json
 import os
 import re
 import subprocess
+import shlex
 import sys
 
 CONFIG_NAMES = ("root", "home", "src")
@@ -139,15 +140,26 @@ def backup_item(snapshot_id, local, copies):
     }
 
 
-def plan_delete(items, side, confirm_only_copy):
-    """Same rules as planDelete in backend/src/deleteCheck.ts."""
+BASE_REASON = ("the next sync sends incrementally from it; deleting it makes the next sync "
+               "a full send")
+
+
+def plan_delete(items, side, confirm_only_copy, base_id=None, confirm_base=False):
+    """Same rules as planDelete in backend/src/deleteCheck.ts.
+
+    base_id is the local snapshot the next sync uses as its incremental parent (the
+    backup disk's .last_synced_snapshot). Deleting it is refused unless confirmed.
+    """
     refused = {}
     only_copy = [i["id"] for i in items if i["exists"] and not i["copies"]]
+    base = base_id if side == "source" and any(i["id"] == base_id and i["exists"] for i in items) else None
     for item in items:
         if not item["exists"]:
             refused[item["id"]] = f"not on the {side} disk"
         elif item["id"] in only_copy and not confirm_only_copy:
             refused[item["id"]] = f"{ONLY_COPY_REASON[side]}; confirm to delete it"
+        elif item["id"] == base and not confirm_base:
+            refused[item["id"]] = f"{BASE_REASON}; confirm to delete it"
     batch = {i["id"] for i in items}
     changed = True
     while changed:
@@ -163,7 +175,23 @@ def plan_delete(items, side, confirm_only_copy):
         "allowed": [i["id"] for i in items if i["id"] not in refused],
         "refused": [{"id": i["id"], "reason": refused[i["id"]]} for i in items if i["id"] in refused],
         "onlyCopy": only_copy,
+        "incrementalBase": base,
     }
+
+
+def incremental_base(disk, config):
+    """The local snapshot id the next sync of config sends incrementally from, or None.
+
+    btrfs_snapshot_sync.sh records it in <disk>/snapshots/<config>/.last_synced_snapshot
+    as the local path, e.g. /.snapshots/2351/snapshot.
+    """
+    try:
+        with open(os.path.join(disk, "snapshots", config, ".last_synced_snapshot"), encoding="utf-8") as f:
+            recorded = f.read().strip()
+    except OSError:
+        return None
+    sid = os.path.basename(os.path.dirname(recorded.rstrip("/")))
+    return sid if ID_RE.match(sid) else None
 
 
 def load_request(path, name, backup_disk):
@@ -198,6 +226,8 @@ def load_request(path, name, backup_disk):
         raise ValueError(f"path is not the configured backup disk {backup_disk}")
     if not isinstance(req.get("confirmOnlyCopy"), bool):
         raise ValueError("confirmOnlyCopy must be true or false")
+    if not isinstance(req.get("confirmBase", False), bool):
+        raise ValueError("confirmBase must be true or false")
     return req
 
 
@@ -282,7 +312,8 @@ def run_request(req, ctx):
     copies = backup_copies(ctx.btrfs, disk, config)
     make = source_item if side == "source" else backup_item
     items = [make(sid, local, copies) for sid in req["ids"]]
-    plan = plan_delete(items, side, req["confirmOnlyCopy"])
+    base_id = incremental_base(disk, config) if side == "source" else None
+    plan = plan_delete(items, side, req["confirmOnlyCopy"], base_id, req.get("confirmBase", False))
 
     deleted = []
     refused = list(plan["refused"])
@@ -295,8 +326,14 @@ def run_request(req, ctx):
             if current != expected:
                 refused.append({"id": sid, "reason": "changed since the check; not deleted"})
                 continue
-            subprocess.run([ctx.btrfs, "subvolume", "delete", target["path"]], check=True,
-                           capture_output=True, text=True)
+            if side == "source":
+                # snapper removes the snapshot and its numbered folder together, so no
+                # leftover folder is left behind. It refuses the snapshot in use.
+                subprocess.run([ctx.snapper, "-c", config, "delete", sid], check=True,
+                               capture_output=True, text=True)
+            else:
+                subprocess.run([ctx.btrfs, "subvolume", "delete", target["path"]], check=True,
+                               capture_output=True, text=True)
             deleted.append(sid)
         except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
             detail = getattr(error, "stderr", "") or str(error)
@@ -309,7 +346,8 @@ def run_request(req, ctx):
     else:
         status = "refused"
     return {**base, "status": status, "deleted": deleted, "refused": refused,
-            "onlyCopy": plan["onlyCopy"], "finishedAt": now_iso()}
+            "onlyCopy": plan["onlyCopy"], "incrementalBase": plan["incrementalBase"],
+            "finishedAt": now_iso()}
 
 
 def write_json_atomic(path, doc):
@@ -320,17 +358,51 @@ def write_json_atomic(path, doc):
     os.replace(tmp, path)
 
 
+def refresh_links(cmd):
+    """Re-export the disk lists the UI's checks read, after a run changed a disk.
+
+    Without this the delete preview reads lists up to an hour old and can say "no
+    copy" for a snapshot that was just sent. A failure is logged, never fatal: the
+    hourly export still runs, and the UI shows the lists as out of date meanwhile.
+    """
+    if not cmd:
+        return
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=600)
+        print("links export refreshed")
+    except (OSError, subprocess.SubprocessError) as error:
+        detail = getattr(error, "stderr", "") or str(error)
+        print(f"links export refresh failed: {detail.strip()}", file=sys.stderr)
+
+
+def links_export_cmd(test):
+    """The command that re-exports the disk lists: LINKS_EXPORT_CMD if set (tests), else
+    `systemctl start` on the units the hourly snapper-tag-links job runs after itself:
+    the backup lists and the local lists (LINKS_EXPORT_UNITS overrides, space-separated).
+    None in test mode without LINKS_EXPORT_CMD."""
+    custom = os.environ.get("LINKS_EXPORT_CMD")
+    if custom:
+        return shlex.split(custom)
+    if test:
+        return None
+    units = os.environ.get("LINKS_EXPORT_UNITS",
+                           "snapshot-links-export.service snapshot-links-local-export.service").split()
+    return ["systemctl", "start", *units]
+
+
 class Context:
-    def __init__(self, btrfs, test, local_base):
+    def __init__(self, btrfs, test, local_base, snapper="snapper"):
         self.btrfs = btrfs
         self.test = test
         self.local_base = local_base
+        self.snapper = snapper
 
 
 def main():
     parser = argparse.ArgumentParser(description="Run queued snapshot deletes (root, host only).")
     parser.add_argument("--delete-dir", default=os.environ.get("DELETE_DIR", "/var/lib/snapshot-sync/delete"))
     parser.add_argument("--btrfs", default=os.environ.get("BTRFS_BIN", "btrfs"))
+    parser.add_argument("--snapper", default=os.environ.get("SNAPPER_BIN", "snapper"))
     parser.add_argument("--test", action="store_true", help="tests only: skip the root and mount checks")
     args = parser.parse_args()
 
@@ -352,9 +424,10 @@ def main():
         "root": os.environ.get("ROOT_SNAPSHOTS", "/.snapshots"),
         "home": os.environ.get("HOME_SNAPSHOTS", "/home/.snapshots"),
         "src": os.environ.get("SRC_SNAPSHOTS", "/home/amitp/src/.snapshots"),
-    })
+    }, args.snapper)
 
     failures = 0
+    changed = False
     for name in sorted(os.listdir(requests_dir)):
         if not name.endswith(".json"):
             continue  # a .tmp file is still being written by the API
@@ -379,6 +452,10 @@ def main():
               f"refused={[r['id'] for r in result['refused']]}")
         if result["status"] == "failed":
             failures += 1
+        if result.get("deleted"):
+            changed = True
+    if changed:
+        refresh_links(links_export_cmd(args.test))
     return 1 if failures else 0
 
 

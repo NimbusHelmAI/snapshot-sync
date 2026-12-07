@@ -12,6 +12,7 @@ import {
   backupItem,
   BackupExport,
   LocalExport,
+  nextToSync,
 } from './deleteCheck';
 import { randomUUID } from 'crypto';
 
@@ -122,6 +123,52 @@ function isBackupPath(queryPath: string): boolean {
 /** Directory holding one config's synced snapshots on a backup disk. */
 function backupConfigDir(diskRoot: string, config: string): string {
   return path.join(diskRoot, BACKUP_SUBDIR, config);
+}
+
+/** Leftover folders already logged ("<config path>/<id>"), so each is logged once. */
+const loggedLeftovers = new Set<string>();
+
+/**
+ * When the newest result in dir was last written, in ms since the epoch, skipping
+ * dry runs; 0 when the folder is missing, empty or unreadable. Used to tell whether a sync or delete
+ * finished after the link exports were written.
+ */
+function newestFileTime(dir: string): number {
+  if (!dir) return 0;
+  try {
+    let newest = 0;
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.endsWith('.json')) continue;
+      const file = path.join(dir, name);
+      try {
+        const mtime = fs.statSync(file).mtimeMs;
+        if (mtime <= newest) continue;
+        // A sync dry run (the sync dialog's preview) changes nothing on the disks.
+        if (JSON.parse(fs.readFileSync(file, 'utf8')).dryRun === true) continue;
+        newest = mtime;
+      } catch {
+        // removed while listing, or not finished being written
+      }
+    }
+    return newest;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * The local snapshot id the next sync of config sends incrementally from, or null.
+ * btrfs_snapshot_sync.sh records it on the backup disk as a local path, e.g.
+ * /.snapshots/2351/snapshot. The host delete script reads the same file again.
+ */
+function readIncrementalBase(diskRoot: string, config: string): string | null {
+  try {
+    const recorded = readTextFile(path.join(backupConfigDir(diskRoot, config), '.last_synced_snapshot'));
+    const id = path.basename(path.dirname(recorded.trim().replace(/\/+$/, '')));
+    return /^[0-9]+$/.test(id) ? id : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The snapper configs this tool knows about, on either disk. */
@@ -355,9 +402,18 @@ app.get('/api/snapshots', (req: Request, res: Response) => {
         } catch (e) {}
       });
 
-      if (leftovers.length > 0) {
+      // Lists are re-read every minute: log a leftover once, when it first shows up.
+      const fresh = leftovers.filter((id) => !loggedLeftovers.has(`${configPath}/${id}`));
+      fresh.forEach((id) => loggedLeftovers.add(`${configPath}/${id}`));
+      // Forget the ones that are gone, so a new leftover with the same id is logged again.
+      for (const key of [...loggedLeftovers]) {
+        if (key.startsWith(`${configPath}/`) && !leftovers.includes(key.slice(configPath.length + 1))) {
+          loggedLeftovers.delete(key);
+        }
+      }
+      if (fresh.length > 0) {
         console.warn(
-          `Leftover folders without a snapshot in ${configPath}: ${leftovers.join(', ')} ` +
+          `Leftover folders without a snapshot in ${configPath}: ${fresh.join(', ')} ` +
             '(remove them from the UI: ⋯ → Remove leftover folder)'
         );
       }
@@ -591,6 +647,7 @@ app.post('/api/delete-requests', (req: Request, res: Response) => {
     path?: unknown;
     side?: unknown;
     confirmOnlyCopy?: unknown;
+    confirmBase?: unknown;
     dryRun?: unknown;
     kind?: unknown;
   };
@@ -622,7 +679,13 @@ app.post('/api/delete-requests', (req: Request, res: Response) => {
       .map((id) => ({ id, reason: 'not a leftover folder (it holds a snapshot, or does not exist)' }));
     const allowedLeftovers = batch.filter((id) => leftovers.has(id));
     if (body.dryRun === true) {
-      return res.json({ side: 'source', allowed: allowedLeftovers, refused: refusedLeftovers, onlyCopy: [] });
+      return res.json({
+        side: 'source',
+        allowed: allowedLeftovers,
+        refused: refusedLeftovers,
+        onlyCopy: [],
+        incrementalBase: null,
+      });
     }
     if (refusedLeftovers.length > 0) {
       return res.status(409).json({ error: 'Some folders are not leftovers', refused: refusedLeftovers });
@@ -667,20 +730,45 @@ app.post('/api/delete-requests', (req: Request, res: Response) => {
     now - Date.parse(local.exportedAt) > DELETE_CHECK_MAX_AGE_MS ||
     now - Date.parse(backup.exportedAt) > DELETE_CHECK_MAX_AGE_MS
   ) {
-    return res.status(409).json({ error: 'The links export is older than 15 minutes; wait for the next export' });
+    return res.status(409).json({
+      error: `The links export is older than ${DELETE_CHECK_MAX_AGE_MS / 60000} minutes; wait for the next export`,
+    });
   }
   // side: 'source' deletes from the local disk, 'backup' from the backup disk.
   const side = body.side === 'backup' ? 'backup' : 'source';
   const confirmOnlyCopy = body.confirmOnlyCopy === true;
+  const confirmBase = body.confirmBase === true;
+  const baseId = side === 'source' ? readIncrementalBase(queryPath, config) : null;
   const items = batch.map((id) =>
     side === 'source'
       ? sourceItem(checkDelete(config, id, local, backup))
       : backupItem(checkBackupDelete(config, id, local, backup)),
   );
-  const plan = planDelete(items, side, confirmOnlyCopy);
+  const plan = planDelete(items, side, confirmOnlyCopy, { baseId, confirmBase });
+  // The check reads the link exports, not the disks. A sync or delete that finished
+  // after they were written is not in them yet, so the plan could say "no copy" for a
+  // snapshot that was just sent. Say so instead of showing a plan that may be wrong.
+  const listedAt = Math.min(Date.parse(local.exportedAt), Date.parse(backup.exportedAt));
+  const lastChange = Math.max(newestFileTime(path.join(SYNC_DIR, 'results')), newestFileTime(path.join(DELETE_DIR, 'results')));
+  // The exports stamp their time to the second (22:07:52), the result files to the
+  // millisecond (22:07:52.4). A worker refreshes the lists right after writing its
+  // result, often within the same second, so compare whole seconds: a list from the
+  // same second as the last change was written after it.
+  const outOfDate = Math.floor(lastChange / 1000) * 1000 > listedAt;
   // dryRun: the dialog shows the plan before the user confirms. Nothing is queued.
   if (body.dryRun === true) {
-    return res.json({ side, allowed: plan.allowed, refused: plan.refused, onlyCopy: plan.onlyCopy });
+    return res.json({
+      listedAt: new Date(listedAt).toISOString(),
+      lastChangeAt: lastChange > 0 ? new Date(lastChange).toISOString() : null,
+      outOfDate,
+      side,
+      allowed: plan.allowed,
+      refused: plan.refused,
+      onlyCopy: plan.onlyCopy,
+      incrementalBase: plan.incrementalBase,
+      // What to sync first so the base moves on and this delete needs no full send.
+      syncFirst: plan.incrementalBase ? nextToSync(Object.keys(local.snapshots), plan.incrementalBase, batch) : null,
+    });
   }
   if (plan.refused.length > 0) {
     return res.status(409).json({
@@ -702,6 +790,7 @@ app.post('/api/delete-requests', (req: Request, res: Response) => {
         side,
         ids: batch,
         confirmOnlyCopy,
+        confirmBase,
         path: queryPath,
         requestedAt: new Date().toISOString(),
       }),

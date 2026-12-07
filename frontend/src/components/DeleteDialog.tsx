@@ -6,7 +6,10 @@
  * Flow: the dialog previews the batch first (the API checks it against btrfs and
  * the exported links, and queues nothing). It shows what would be deleted and
  * what would be refused. A snapshot with no copy on the other disk is deleted
- * only after the user ticks the confirmation. Submitting queues the batch for the
+ * only after the user ticks the confirmation. On the local disk, so is the snapshot
+ * the next sync sends incrementally from (deleting it makes that sync a full send);
+ * local snapshots are deleted with snapper, so no leftover folder stays behind.
+ * Submitting queues the batch for the
  * host, which checks it again from btrfs before it deletes anything; the dialog
  * then polls for the host's result.
  *
@@ -42,9 +45,15 @@ export interface DeleteDialogProps {
   onClose: () => void;
   /** Called once with the host's result, so the caller can reload and deselect. */
   onDone: (result: DeleteResult) => void;
+  /** Local disk only: close this dialog and open a sync of this one snapshot. */
+  onSyncFirst?: (id: string) => void;
 }
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** How often, and for how long, the dialog re-checks while the disk lists are out of date. */
+const OUT_OF_DATE_POLL_MS = 5000;
+const OUT_OF_DATE_WAIT_MS = 2 * 60 * 1000;
 
 export const DeleteDialog: React.FC<DeleteDialogProps> = ({
   side,
@@ -55,11 +64,13 @@ export const DeleteDialog: React.FC<DeleteDialogProps> = ({
   kind = 'snapshots',
   onClose,
   onDone,
+  onSyncFirst,
 }) => {
   const leftover = kind === 'leftover';
   const [plan, setPlan] = useState<DeletePlan | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
   const [confirmOnlyCopy, setConfirmOnlyCopy] = useState(false);
+  const [confirmBase, setConfirmBase] = useState(false);
   const [requestId, setRequestId] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [result, setResult] = useState<DeleteResult | null>(null);
@@ -71,18 +82,36 @@ export const DeleteDialog: React.FC<DeleteDialogProps> = ({
   const diskName = side === 'source' ? 'local disk' : 'backup disk';
   const otherName = side === 'source' ? 'backup disk' : 'local disk';
 
-  // Preview the batch once, when the dialog opens.
+  // Preview the batch when the dialog opens. If the disk lists are older than the last
+  // sync or delete, check again every few seconds until they are refreshed (the host
+  // refreshes them after each sync and delete), for up to OUT_OF_DATE_WAIT_MS.
+  const [waitedOut, setWaitedOut] = useState(false);
   useEffect(() => {
     let alive = true;
-    previewDelete(side, config, ids, diskPath, kind)
-      .then((p) => {
-        if (alive) setPlan(p);
-      })
-      .catch((error) => {
-        if (alive) setPlanError(errorText(error));
-      });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (!diskPath) {
+      setPlanError('Show the backup disk on the other side first: the check compares against it.');
+      return;
+    }
+    const started = Date.now();
+    const check = () => {
+      previewDelete(side, config, ids, diskPath, kind)
+        .then((p) => {
+          if (!alive) return;
+          setPlan(p);
+          if (p.outOfDate) {
+            if (Date.now() - started < OUT_OF_DATE_WAIT_MS) timer = setTimeout(check, OUT_OF_DATE_POLL_MS);
+            else setWaitedOut(true);
+          }
+        })
+        .catch((error) => {
+          if (alive) setPlanError(errorText(error));
+        });
+    };
+    check();
     return () => {
       alive = false;
+      if (timer) clearTimeout(timer);
     };
     // The preview is for the batch the dialog was opened with.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -130,13 +159,17 @@ export const DeleteDialog: React.FC<DeleteDialogProps> = ({
   }, [requestId]);
 
   const onlyCopyAllowed = plan ? plan.onlyCopy.filter((id) => plan.allowed.includes(id)) : [];
+  const baseAllowed =
+    plan && plan.incrementalBase && plan.allowed.includes(plan.incrementalBase) ? plan.incrementalBase : null;
   const hasRefused = (plan?.refused.length ?? 0) > 0;
   const submitting = requestId !== null;
   const canSubmit =
     !!plan &&
+    !plan.outOfDate &&
     !hasRefused &&
     plan.allowed.length > 0 &&
     (onlyCopyAllowed.length === 0 || confirmOnlyCopy) &&
+    (baseAllowed === null || confirmBase) &&
     !submitting &&
     !result;
 
@@ -181,7 +214,15 @@ export const DeleteDialog: React.FC<DeleteDialogProps> = ({
     setSubmitError(null);
     try {
       // Submit exactly the batch the preview showed.
-      const id = await requestDelete(side, config, plan.allowed, diskPath, confirmOnlyCopy, kind);
+      const id = await requestDelete(
+        side,
+        config,
+        plan.allowed,
+        diskPath,
+        confirmOnlyCopy,
+        kind,
+        baseAllowed !== null && confirmBase
+      );
       setRequestId(id);
     } catch (error) {
       // A 409 here means the snapshots changed since the preview.
@@ -218,13 +259,36 @@ export const DeleteDialog: React.FC<DeleteDialogProps> = ({
           ) : (
             <p className={styles.note}>
               Config <strong>{config}</strong>, {ids.length} selected snapshot{ids.length === 1 ? '' : 's'}.
-              Snapshots are deleted on the {diskName}. The {otherName} is not changed.
+              Snapshots are deleted on the {diskName}
+              {side === 'source' ? ' with snapper, which removes each snapshot together with its folder' : ''}.
+              The {otherName} is not changed.
             </p>
           )}
 
           {!plan && !planError && <p>Checking the selection…</p>}
 
           {planError && <p className={styles.error}>{planError}</p>}
+
+          {plan?.outOfDate && !result && (
+            <section className={styles.onlyCopy}>
+              <h3>Waiting for the disk lists to refresh</h3>
+              <p>
+                This check reads lists of both disks that the host writes. They are from{' '}
+                {plan.listedAt ? new Date(plan.listedAt).toLocaleTimeString() : 'earlier'}, before the last sync or
+                delete finished
+                {plan.lastChangeAt ? ` (${new Date(plan.lastChangeAt).toLocaleTimeString()})` : ''}, so what
+                follows may be wrong, for example "no copy" for a snapshot that was just sent. Delete stays off
+                until the lists are refreshed.
+              </p>
+              {waitedOut ? (
+                <p className={styles.warn}>
+                  Still not refreshed. Run the links export on the host, then open Delete… again.
+                </p>
+              ) : (
+                <p className={styles.note}>Checking again every few seconds…</p>
+              )}
+            </section>
+          )}
 
           {plan && !result && (
             <>
@@ -268,6 +332,50 @@ export const DeleteDialog: React.FC<DeleteDialogProps> = ({
                       disabled={submitting}
                     />
                     I understand these have no other copy and want to delete them.
+                  </label>
+                </section>
+              )}
+
+              {baseAllowed && (
+                <section className={styles.onlyCopy}>
+                  <h3>Base of the next sync</h3>
+                  <p>
+                    Nothing is built on <strong>{baseAllowed}</strong> yet, but it is the last snapshot
+                    sent, so the next sync of <strong>{config}</strong> sends its changes on top of it.
+                    Deleting it makes that sync a full send (it can take hours and cannot resume if
+                    interrupted).
+                  </p>
+                  {plan.syncFirst ? (
+                    <p>
+                      To avoid that, sync <strong>{plan.syncFirst}</strong> first: it is a small
+                      incremental send, and afterwards {baseAllowed} can be deleted without this warning.
+                      {onSyncFirst && (
+                        <>
+                          {' '}
+                          <button
+                            className={styles.secondary}
+                            onClick={() => onSyncFirst(plan.syncFirst!)}
+                            disabled={submitting}
+                          >
+                            Sync {plan.syncFirst} first
+                          </button>
+                        </>
+                      )}
+                    </p>
+                  ) : (
+                    <p>
+                      No newer snapshot exists yet. Once snapper takes one, sync it first and{' '}
+                      {baseAllowed} can be deleted without this warning.
+                    </p>
+                  )}
+                  <label className={styles.confirmRow}>
+                    <input
+                      type="checkbox"
+                      checked={confirmBase}
+                      onChange={(e) => setConfirmBase(e.target.checked)}
+                      disabled={submitting}
+                    />
+                    I understand the next sync of {config} will be a full send.
                   </label>
                 </section>
               )}

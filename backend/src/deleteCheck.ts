@@ -175,6 +175,36 @@ export interface DeletePlan {
   refused: { id: string; reason: string }[];
   /** Snapshots with no copy on the other side. They are deleted only when confirmed. */
   onlyCopy: string[];
+  /**
+   * The local snapshot in the batch that the next sync sends incrementally from, or
+   * null. Deleting it makes the next sync a full send, so it is deleted only when
+   * confirmed. Always null on the backup side.
+   */
+  incrementalBase: string | null;
+}
+
+/** Why the next sync's incremental parent is not deleted without confirmation. */
+export const BASE_REASON =
+  'the next sync sends incrementally from it; deleting it makes the next sync a full send';
+
+/**
+ * The local snapshot to sync before deleting the incremental base: the oldest local
+ * snapshot newer than the base that is not being deleted. Syncing it is a small
+ * incremental send, and it becomes the new base. Null if there is none yet.
+ */
+export function nextToSync(localIds: string[], baseId: string, batch: string[]): string | null {
+  const newer = localIds
+    .filter((id) => /^[0-9]+$/.test(id) && Number(id) > Number(baseId) && !batch.includes(id))
+    .sort((a, b) => Number(a) - Number(b));
+  return newer[0] ?? null;
+}
+
+/** Options for planDelete beyond the only-copy confirmation. */
+export interface PlanOptions {
+  /** Local id of the next sync's incremental parent (.last_synced_snapshot), if known. */
+  baseId?: string | null;
+  /** The user confirmed deleting that parent. */
+  confirmBase?: boolean;
 }
 
 const ONLY_COPY_REASON: Record<'source' | 'backup', string> = {
@@ -188,16 +218,27 @@ const ONLY_COPY_REASON: Record<'source' | 'backup', string> = {
  * deletes anything. A snapshot is refused when it is not on the side being deleted, or
  * when a newer snapshot on that side is built on it and is not deleted in the same
  * batch (the refusal then passes to its parent). A snapshot with no copy on the other
- * side is refused unless the batch is confirmed.
+ * side is refused unless the batch is confirmed. On the local side, the next sync's
+ * incremental parent is refused unless that is confirmed too.
  */
-export function planDelete(items: BatchItem[], side: 'source' | 'backup', confirmOnlyCopy: boolean): DeletePlan {
+export function planDelete(
+  items: BatchItem[],
+  side: 'source' | 'backup',
+  confirmOnlyCopy: boolean,
+  options: PlanOptions = {},
+): DeletePlan {
   const refused = new Map<string, string>();
   const onlyCopy = items.filter((i) => i.exists && i.copies.length === 0).map((i) => i.id);
+  const baseId = options.baseId ?? null;
+  const incrementalBase =
+    side === 'source' && baseId !== null && items.some((i) => i.id === baseId && i.exists) ? baseId : null;
   for (const item of items) {
     if (!item.exists) {
       refused.set(item.id, `not on the ${side} disk`);
     } else if (onlyCopy.includes(item.id) && !confirmOnlyCopy) {
       refused.set(item.id, `${ONLY_COPY_REASON[side]}; confirm to delete it`);
+    } else if (item.id === incrementalBase && !options.confirmBase) {
+      refused.set(item.id, `${BASE_REASON}; confirm to delete it`);
     }
   }
   const batch = new Set(items.map((i) => i.id));
@@ -219,5 +260,6 @@ export function planDelete(items: BatchItem[], side: 'source' | 'backup', confir
       .filter((i) => refused.has(i.id))
       .map((i) => ({ id: i.id, reason: refused.get(i.id)! })),
     onlyCopy,
+    incrementalBase,
   };
 }
