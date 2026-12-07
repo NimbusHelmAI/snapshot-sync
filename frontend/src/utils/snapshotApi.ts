@@ -213,6 +213,8 @@ export async function loadLocalLinks(
 export type DeleteSide = 'source' | 'backup';
 
 /** What a delete would do, before the user confirms it. Nothing is queued by a preview. */
+// The check reads the link exports (written on the host), not the disks themselves:
+// see listedAt / outOfDate below.
 export interface DeletePlan {
   side: DeleteSide;
   /** Snapshots that would be deleted if confirmed. */
@@ -221,6 +223,26 @@ export interface DeletePlan {
   refused: { id: string; reason: string }[];
   /** Snapshots among `allowed` that have no copy on the other disk. */
   onlyCopy: string[];
+  /** When the disk lists this check used were written (ISO time). */
+  listedAt?: string;
+  /** When the last sync or delete finished, if any (ISO time). */
+  lastChangeAt?: string | null;
+  /**
+   * A sync or delete finished after the lists were written, so this plan may be
+   * wrong (e.g. "no copy" for a snapshot that was just sent). Wait for the refresh.
+   */
+  outOfDate?: boolean;
+  /**
+   * Local disk only: the snapshot in the batch the next sync sends incrementally
+   * from. Deleting it makes the next sync a full send. Null when not in the batch.
+   */
+  incrementalBase: string | null;
+  /**
+   * When incrementalBase is set: the local snapshot to sync first (the oldest newer
+   * one not being deleted). Syncing it moves the base on, so the delete needs no
+   * full send. Null when no newer snapshot exists yet.
+   */
+  syncFirst?: string | null;
 }
 
 /** The outcome of a queued delete, written by the host script. */
@@ -233,9 +255,14 @@ export interface DeleteResult {
   deleted: string[];
   refused: { id: string; reason: string }[];
   onlyCopy: string[];
+  /** 'leftover' when the request removed leftover folders instead of snapshots. */
+  kind?: DeleteKind;
   error?: string;
   finishedAt: string | null;
 }
+
+/** What a delete removes: snapshots, or local leftover folders whose snapshot is gone. */
+export type DeleteKind = 'snapshots' | 'leftover';
 
 /** Body of a delete request. dryRun previews the plan and queues nothing. */
 interface DeleteBody {
@@ -244,7 +271,9 @@ interface DeleteBody {
   ids: string[];
   path: string;
   confirmOnlyCopy: boolean;
+  confirmBase?: boolean;
   dryRun?: boolean;
+  kind?: DeleteKind;
 }
 
 async function postDelete(body: DeleteBody): Promise<Response> {
@@ -263,17 +292,20 @@ export async function previewDelete(
   side: DeleteSide,
   configName: string,
   ids: string[],
-  path: string
+  path: string,
+  kind: DeleteKind = 'snapshots'
 ): Promise<DeletePlan> {
-  // confirmOnlyCopy is true so the preview shows the most that could go; the
-  // dialog only lets the user submit when it has confirmed the only copies.
+  // The confirmations are true so the preview shows the most that could go; the
+  // dialog only lets the user submit once each warning it shows is confirmed.
   const response = await postDelete({
     config: configName,
     side,
     ids,
     path,
     confirmOnlyCopy: true,
+    confirmBase: true,
     dryRun: true,
+    kind,
   });
   await throwIfNotOk(response, 'Could not check the delete');
   return response.json();
@@ -288,7 +320,9 @@ export async function requestDelete(
   configName: string,
   ids: string[],
   path: string,
-  confirmOnlyCopy: boolean
+  confirmOnlyCopy: boolean,
+  kind: DeleteKind = 'snapshots',
+  confirmBase = false
 ): Promise<string> {
   const response = await postDelete({
     config: configName,
@@ -296,6 +330,8 @@ export async function requestDelete(
     ids,
     path,
     confirmOnlyCopy,
+    confirmBase,
+    kind,
   });
   await throwIfNotOk(response, 'Could not queue the delete');
   const data = await response.json();

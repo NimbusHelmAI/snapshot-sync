@@ -12,6 +12,7 @@ import {
   backupItem,
   BackupExport,
   LocalExport,
+  nextToSync,
 } from './deleteCheck';
 import { randomUUID } from 'crypto';
 
@@ -124,6 +125,52 @@ function backupConfigDir(diskRoot: string, config: string): string {
   return path.join(diskRoot, BACKUP_SUBDIR, config);
 }
 
+/** Leftover folders already logged ("<config path>/<id>"), so each is logged once. */
+const loggedLeftovers = new Set<string>();
+
+/**
+ * When the newest result in dir was last written, in ms since the epoch, skipping
+ * dry runs; 0 when the folder is missing, empty or unreadable. Used to tell whether a sync or delete
+ * finished after the link exports were written.
+ */
+function newestFileTime(dir: string): number {
+  if (!dir) return 0;
+  try {
+    let newest = 0;
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.endsWith('.json')) continue;
+      const file = path.join(dir, name);
+      try {
+        const mtime = fs.statSync(file).mtimeMs;
+        if (mtime <= newest) continue;
+        // A sync dry run (the sync dialog's preview) changes nothing on the disks.
+        if (JSON.parse(fs.readFileSync(file, 'utf8')).dryRun === true) continue;
+        newest = mtime;
+      } catch {
+        // removed while listing, or not finished being written
+      }
+    }
+    return newest;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * The local snapshot id the next sync of config sends incrementally from, or null.
+ * btrfs_snapshot_sync.sh records it on the backup disk as a local path, e.g.
+ * /.snapshots/2351/snapshot. The host delete script reads the same file again.
+ */
+function readIncrementalBase(diskRoot: string, config: string): string | null {
+  try {
+    const recorded = readTextFile(path.join(backupConfigDir(diskRoot, config), '.last_synced_snapshot'));
+    const id = path.basename(path.dirname(recorded.trim().replace(/\/+$/, '')));
+    return /^[0-9]+$/.test(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The snapper configs this tool knows about, on either disk. */
 const CONFIG_NAMES = ['root', 'home', 'src'] as const;
 
@@ -233,6 +280,27 @@ function listSnapshotIds(configPath: string, subvolumesOnly = false): string[] |
   }
 }
 
+/**
+ * True when a local snapper folder is a leftover: a numbered folder whose
+ * snapshot is gone, so it holds only snapper's metadata (info.xml). A delete that
+ * stopped partway leaves these. null when the folder cannot be read.
+ */
+function isLeftoverFolder(dir: string): boolean | null {
+  try {
+    const entries = listDirEntries(dir);
+    return entries === null ? null : !entries.includes('snapshot');
+  } catch {
+    return null;
+  }
+}
+
+/** The leftover folders of one local config, by id. */
+function localLeftoverIds(config: string): Set<string> {
+  const dir = localConfigDir(config);
+  const ids = listSnapshotIds(dir) ?? [];
+  return new Set(ids.filter((id) => isLeftoverFolder(path.join(dir, id)) === true));
+}
+
 app.use((req: Request, res: Response, next) => {
   // req.hostname is the Host header with the port stripped.
   if (!ALLOWED_HOSTNAMES.has(req.hostname)) {
@@ -277,6 +345,7 @@ app.get('/api/snapshots', (req: Request, res: Response) => {
       }
       
       const snapshots: any[] = [];
+      const leftovers: string[] = [];
       let entries: string[];
       let unreadableDates = 0;
       let firstDateError = '';
@@ -322,11 +391,32 @@ app.get('/api/snapshots', (req: Request, res: Response) => {
             if (stat.isDirectory()) {
               snapshots.push({ id: entry, config, date });
             }
+          } else if (isLeftoverFolder(snapshotPath) === true) {
+            // Listed so the UI can show it and offer to remove it, but marked: it
+            // holds no snapshot, so it can never be synced or browsed.
+            leftovers.push(entry);
+            snapshots.push({ id: entry, config, date, ghost: true });
           } else {
             snapshots.push({ id: entry, config, date });
           }
         } catch (e) {}
       });
+
+      // Lists are re-read every minute: log a leftover once, when it first shows up.
+      const fresh = leftovers.filter((id) => !loggedLeftovers.has(`${configPath}/${id}`));
+      fresh.forEach((id) => loggedLeftovers.add(`${configPath}/${id}`));
+      // Forget the ones that are gone, so a new leftover with the same id is logged again.
+      for (const key of [...loggedLeftovers]) {
+        if (key.startsWith(`${configPath}/`) && !leftovers.includes(key.slice(configPath.length + 1))) {
+          loggedLeftovers.delete(key);
+        }
+      }
+      if (fresh.length > 0) {
+        console.warn(
+          `Leftover folders without a snapshot in ${configPath}: ${fresh.join(', ')} ` +
+            '(remove them from the UI: ⋯ → Remove leftover folder)'
+        );
+      }
 
       if (unreadableDates > 0) {
         console.error(
@@ -536,6 +626,20 @@ app.get('/api/backup-delete-check/:config/:id', (req: Request, res: Response) =>
 const DELETE_BATCH_MAX = 50;
 const REQUEST_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+/** Writes one delete request for the host (tmp, then rename) and returns its id. */
+function queueDeleteRequest(fields: Record<string, unknown>): string {
+  const requestId = randomUUID();
+  const requestsDir = path.join(DELETE_DIR, 'requests');
+  const file = path.join(requestsDir, `${requestId}.json`);
+  fs.mkdirSync(requestsDir, { recursive: true });
+  fs.writeFileSync(
+    `${file}.tmp`,
+    JSON.stringify({ requestId, ...fields, requestedAt: new Date().toISOString() }),
+  );
+  fs.renameSync(`${file}.tmp`, file);
+  return requestId;
+}
+
 app.post('/api/delete-requests', (req: Request, res: Response) => {
   const body = (req.body ?? {}) as {
     config?: unknown;
@@ -543,7 +647,9 @@ app.post('/api/delete-requests', (req: Request, res: Response) => {
     path?: unknown;
     side?: unknown;
     confirmOnlyCopy?: unknown;
+    confirmBase?: unknown;
     dryRun?: unknown;
+    kind?: unknown;
   };
   const config = body.config;
   if (typeof config !== 'string' || !(CONFIG_NAMES as readonly string[]).includes(config)) {
@@ -561,6 +667,36 @@ app.post('/api/delete-requests', (req: Request, res: Response) => {
   const batch = ids as string[];
   if (new Set(batch).size !== batch.length) {
     return res.status(400).json({ error: 'Duplicate snapshot ids' });
+  }
+  // kind 'leftover': remove local folders whose snapshot is gone. Local disk only,
+  // so neither the backup disk nor the links export is needed. The host checks
+  // every folder again before it removes anything.
+  if (body.kind === 'leftover') {
+    if (!DELETE_DIR) return res.status(503).json({ error: 'DELETE_DIR must be set' });
+    const leftovers = localLeftoverIds(config);
+    const refusedLeftovers = batch
+      .filter((id) => !leftovers.has(id))
+      .map((id) => ({ id, reason: 'not a leftover folder (it holds a snapshot, or does not exist)' }));
+    const allowedLeftovers = batch.filter((id) => leftovers.has(id));
+    if (body.dryRun === true) {
+      return res.json({
+        side: 'source',
+        allowed: allowedLeftovers,
+        refused: refusedLeftovers,
+        onlyCopy: [],
+        incrementalBase: null,
+      });
+    }
+    if (refusedLeftovers.length > 0) {
+      return res.status(409).json({ error: 'Some folders are not leftovers', refused: refusedLeftovers });
+    }
+    try {
+      return res.status(202).json({
+        requestId: queueDeleteRequest({ kind: 'leftover', config, side: 'source', ids: batch }),
+      });
+    } catch (error) {
+      return res.status(500).json({ error: describeError(error) });
+    }
   }
   const queryPath = typeof body.path === 'string' ? body.path : '';
   if (!queryPath || !isBackupPath(queryPath)) {
@@ -594,20 +730,45 @@ app.post('/api/delete-requests', (req: Request, res: Response) => {
     now - Date.parse(local.exportedAt) > DELETE_CHECK_MAX_AGE_MS ||
     now - Date.parse(backup.exportedAt) > DELETE_CHECK_MAX_AGE_MS
   ) {
-    return res.status(409).json({ error: 'The links export is older than 15 minutes; wait for the next export' });
+    return res.status(409).json({
+      error: `The links export is older than ${DELETE_CHECK_MAX_AGE_MS / 60000} minutes; wait for the next export`,
+    });
   }
   // side: 'source' deletes from the local disk, 'backup' from the backup disk.
   const side = body.side === 'backup' ? 'backup' : 'source';
   const confirmOnlyCopy = body.confirmOnlyCopy === true;
+  const confirmBase = body.confirmBase === true;
+  const baseId = side === 'source' ? readIncrementalBase(queryPath, config) : null;
   const items = batch.map((id) =>
     side === 'source'
       ? sourceItem(checkDelete(config, id, local, backup))
       : backupItem(checkBackupDelete(config, id, local, backup)),
   );
-  const plan = planDelete(items, side, confirmOnlyCopy);
+  const plan = planDelete(items, side, confirmOnlyCopy, { baseId, confirmBase });
+  // The check reads the link exports, not the disks. A sync or delete that finished
+  // after they were written is not in them yet, so the plan could say "no copy" for a
+  // snapshot that was just sent. Say so instead of showing a plan that may be wrong.
+  const listedAt = Math.min(Date.parse(local.exportedAt), Date.parse(backup.exportedAt));
+  const lastChange = Math.max(newestFileTime(path.join(SYNC_DIR, 'results')), newestFileTime(path.join(DELETE_DIR, 'results')));
+  // The exports stamp their time to the second (22:07:52), the result files to the
+  // millisecond (22:07:52.4). A worker refreshes the lists right after writing its
+  // result, often within the same second, so compare whole seconds: a list from the
+  // same second as the last change was written after it.
+  const outOfDate = Math.floor(lastChange / 1000) * 1000 > listedAt;
   // dryRun: the dialog shows the plan before the user confirms. Nothing is queued.
   if (body.dryRun === true) {
-    return res.json({ side, allowed: plan.allowed, refused: plan.refused, onlyCopy: plan.onlyCopy });
+    return res.json({
+      listedAt: new Date(listedAt).toISOString(),
+      lastChangeAt: lastChange > 0 ? new Date(lastChange).toISOString() : null,
+      outOfDate,
+      side,
+      allowed: plan.allowed,
+      refused: plan.refused,
+      onlyCopy: plan.onlyCopy,
+      incrementalBase: plan.incrementalBase,
+      // What to sync first so the base moves on and this delete needs no full send.
+      syncFirst: plan.incrementalBase ? nextToSync(Object.keys(local.snapshots), plan.incrementalBase, batch) : null,
+    });
   }
   if (plan.refused.length > 0) {
     return res.status(409).json({
@@ -629,6 +790,7 @@ app.post('/api/delete-requests', (req: Request, res: Response) => {
         side,
         ids: batch,
         confirmOnlyCopy,
+        confirmBase,
         path: queryPath,
         requestedAt: new Date().toISOString(),
       }),
@@ -748,10 +910,12 @@ app.post('/api/sync-requests', (req: Request, res: Response) => {
   // Oldest first, so each snapshot can be sent as an incremental off the one before it.
   const ordered = [...batch].sort((a, b) => Number(a) - Number(b));
   const localIds = new Set(listSnapshotIds(localConfigDir(config)) ?? []);
+  const leftovers = localLeftoverIds(config);
   const backupDir = backupConfigDir(queryPath, config);
   const refused: { id: string; reason: string }[] = [];
   for (const id of ordered) {
     if (!localIds.has(id)) refused.push({ id, reason: 'not on the local disk' });
+    else if (leftovers.has(id)) refused.push({ id, reason: 'leftover folder: the snapshot inside is gone' });
     else if (existsSync(path.join(backupDir, id))) refused.push({ id, reason: 'already on the backup disk' });
   }
   const refusedIds = new Set(refused.map((r) => r.id));

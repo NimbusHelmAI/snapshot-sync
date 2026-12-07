@@ -193,4 +193,27 @@ do
 done
 pass "7: invalid requests (config, ids, path, dryRun, id/name mismatch, not JSON) are set aside"
 
+# 15. After a run that sent something, the disk lists the UI checks are re-exported;
+#     after a dry run or a refused list they are not (nothing changed on the disks).
+fresh; printf '#!/usr/bin/env bash\necho exported >> "%s/exports.log"\n' "$T" > "$T/fake-export"; chmod +x "$T/fake-export"
+rm -f "$T/exports.log"; rid=$(submit 11)
+LINKS_EXPORT_CMD="$T/fake-export" FAKE_MODE=ok run_host
+test "$(cat "$T/exports.log" 2>/dev/null)" = "exported"
+pass "15: a run that sent snapshots re-exports the disk lists once"
+fresh; printf '#!/usr/bin/env bash\necho exported >> "%s/exports.log"\n' "$T" > "$T/fake-export"; chmod +x "$T/fake-export"
+rm -f "$T/exports.log"; rid=$(submit 11 '{"dryRun": true}')
+LINKS_EXPORT_CMD="$T/fake-export" FAKE_MODE=ok run_host
+test ! -e "$T/exports.log"
+fresh; printf '#!/usr/bin/env bash\necho exported >> "%s/exports.log"\n' "$T" > "$T/fake-export"; chmod +x "$T/fake-export"
+rm -f "$T/exports.log"; rid=$(submit 11,12)
+LINKS_EXPORT_CMD="$T/fake-export" FAKE_MODE=refused run_host
+test ! -e "$T/exports.log"
+pass "15: a dry run or a refused list does not re-export"
+# A failing export is logged, not fatal: the result is still written as done.
+fresh; rid=$(submit 11)
+LINKS_EXPORT_CMD="false" FAKE_MODE=ok run_host
+expect "$rid" 'r["status"] == "done"'
+grep -q "links export refresh failed" "$T/host.out"
+pass "15: a failing re-export is logged and the run still counts as done"
+
 echo "sync-requests: all cases passed"

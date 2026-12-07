@@ -34,6 +34,7 @@ import json
 import os
 import re
 import subprocess
+import shlex
 import sys
 
 CONFIG_NAMES = ("root", "home", "src")
@@ -181,6 +182,38 @@ def run_request(req, ctx, paths):
             "finishedAt": now_iso()}
 
 
+def refresh_links(cmd):
+    """Re-export the disk lists the UI's checks read, after a run changed a disk.
+
+    Without this the delete preview reads lists up to an hour old and can say "no
+    copy" for a snapshot that was just sent. A failure is logged, never fatal: the
+    hourly export still runs, and the UI shows the lists as out of date meanwhile.
+    """
+    if not cmd:
+        return
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=600)
+        print("links export refreshed")
+    except (OSError, subprocess.SubprocessError) as error:
+        detail = getattr(error, "stderr", "") or str(error)
+        print(f"links export refresh failed: {detail.strip()}", file=sys.stderr)
+
+
+def links_export_cmd(test):
+    """The command that re-exports the disk lists: LINKS_EXPORT_CMD if set (tests), else
+    `systemctl start` on the units the hourly snapper-tag-links job runs after itself:
+    the backup lists and the local lists (LINKS_EXPORT_UNITS overrides, space-separated).
+    None in test mode without LINKS_EXPORT_CMD."""
+    custom = os.environ.get("LINKS_EXPORT_CMD")
+    if custom:
+        return shlex.split(custom)
+    if test:
+        return None
+    units = os.environ.get("LINKS_EXPORT_UNITS",
+                           "snapshot-links-export.service snapshot-links-local-export.service").split()
+    return ["systemctl", "start", *units]
+
+
 class Context:
     def __init__(self, sync_script, test):
         self.sync_script = sync_script
@@ -215,6 +248,7 @@ def main():
     ctx = Context(args.sync_script, args.test)
 
     failures = 0
+    changed = False
     for name in sorted(os.listdir(requests_dir)):
         if not name.endswith(".json"):
             continue  # a .tmp file is still being written by the API
@@ -264,6 +298,10 @@ def main():
         print(f"{result['status']}  {rid}  config={req['config']} ids={req['ids']}")
         if result["status"] in ("failed", "partial"):
             failures += 1
+        if not req.get("dryRun", False) and result.get("sent", 0):
+            changed = True
+    if changed:
+        refresh_links(links_export_cmd(args.test))
     return 1 if failures else 0
 
 
