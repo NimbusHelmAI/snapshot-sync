@@ -188,15 +188,35 @@ export const BASE_REASON =
   'the next sync sends incrementally from it; deleting it makes the next sync a full send';
 
 /**
- * The local snapshot to sync before deleting the incremental base: the oldest local
- * snapshot newer than the base that is not being deleted. Syncing it is a small
- * incremental send, and it becomes the new base. Null if there is none yet.
+ * The sync chain of a config (NHA-127): the local snapshots newer than the base of
+ * the next sync that have no copy on the backup disk yet, oldest first. They go to
+ * the backup one after another, each as a diff on the one before, starting from the
+ * base; deleting the base before they are sent makes the first of them a full send.
+ *
+ * The base itself is not in the list. Snapshots in `exclude` (e.g. the ones being
+ * deleted) are left out. Empty when there is no base or nothing newer is unsynced.
  */
-export function nextToSync(localIds: string[], baseId: string, batch: string[]): string | null {
-  const newer = localIds
-    .filter((id) => /^[0-9]+$/.test(id) && Number(id) > Number(baseId) && !batch.includes(id))
+export function syncChain(
+  localIds: string[],
+  onBackup: (id: string) => boolean,
+  baseId: string | null,
+  exclude: string[] = [],
+): string[] {
+  if (baseId === null || !/^[0-9]+$/.test(baseId)) return [];
+  return localIds
+    .filter((id) => /^[0-9]+$/.test(id) && Number(id) > Number(baseId))
+    .filter((id) => !exclude.includes(id) && !onBackup(id))
     .sort((a, b) => Number(a) - Number(b));
-  return newer[0] ?? null;
+}
+
+/** True when a local snapshot has a copy on the backup disk (by received UUID). */
+export function hasBackupCopy(
+  config: string,
+  id: string,
+  local: LocalExport | null,
+  backup: BackupExport | null,
+): boolean {
+  return checkDelete(config, id, local, backup).backupIds.length > 0;
 }
 
 /** Options for planDelete beyond the only-copy confirmation. */

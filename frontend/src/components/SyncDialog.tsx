@@ -55,6 +55,33 @@ export interface SyncDialogProps {
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const FINAL = new Set(['done', 'partial', 'refused', 'failed']);
 
+/**
+ * Rough time left for a full send, in seconds: the bytes still to send at the
+ * average rate since this snapshot started. Null until a minute has passed (the
+ * rate is too jumpy before that), for an incremental (its size is not known in
+ * advance), or once the estimate is reached.
+ */
+function timeLeftSeconds(
+  estimatedBytes: number | null | undefined,
+  bytesSent: number | null | undefined,
+  snapshotSeconds: number | null,
+): number | null {
+  if (!estimatedBytes || bytesSent == null || snapshotSeconds === null) return null;
+  if (snapshotSeconds < 60 || bytesSent <= 0 || bytesSent >= estimatedBytes) return null;
+  const rate = bytesSent / snapshotSeconds;
+  return (estimatedBytes - bytesSent) / rate;
+}
+
+/** A rough duration for "about … left": "about 1 h 7 min", "about 12 min", "under a minute". */
+function formatRough(totalSeconds: number): string {
+  const min = Math.round(totalSeconds / 60);
+  if (min < 1) return 'under a minute';
+  if (min < 60) return `about ${min} min`;
+  const h = Math.floor(min / 60);
+  const m = min % 60;
+  return m === 0 ? `about ${h} h` : `about ${h} h ${m} min`;
+}
+
 /** 75 → "1m 15s". */
 function formatDuration(totalSeconds: number): string {
   const s = Math.max(0, Math.round(totalSeconds));
@@ -229,6 +256,10 @@ export const SyncDialog: React.FC<SyncDialogProps> = ({
     progress && progress.bytesSent !== null && snapshotSeconds && snapshotSeconds > 2
       ? progress.bytesSent / snapshotSeconds
       : null;
+  const secondsLeft =
+    progress?.mode === 'full'
+      ? timeLeftSeconds(progress.estimatedBytes, progress.bytesSent, snapshotSeconds)
+      : null;
   const startedMs = state?.startedAt ? Date.parse(state.startedAt) : NaN;
   const elapsed = Number.isFinite(startedMs) ? (now - startedMs) / 1000 : null;
   const finishedSeconds =
@@ -280,7 +311,27 @@ export const SyncDialog: React.FC<SyncDialogProps> = ({
                   </p>
                 </section>
               ) : (
-                <p className={styles.warn}>Nothing in the selection can be sent.</p>
+                <p className={styles.warn}>
+                  {((plan.skipped?.length ?? 0) > 0 || (plan.gone?.length ?? 0) > 0) && !hasRefused
+                    ? 'Nothing to send: the selection is already on the backup disk or no longer on the local disk.'
+                    : 'Nothing in the selection can be sent.'}
+                </p>
+              )}
+              {plan.skipped && plan.skipped.length > 0 && (
+                <section>
+                  <h3>Already on the backup ({plan.skipped.length}), skipped</h3>
+                  <p className={styles.ids}>{plan.skipped.join(', ')}</p>
+                </section>
+              )}
+              {plan.gone && plan.gone.length > 0 && (
+                <section>
+                  <h3>No longer on the local disk ({plan.gone.length}), skipped</h3>
+                  <p className={styles.ids}>{plan.gone.join(', ')}</p>
+                  <p className={styles.note}>
+                    Removed after the list was read, most likely by snapper&apos;s cleanup. Nothing to send;
+                    the next snapshot is sent on top of the one before it.
+                  </p>
+                </section>
               )}
               {hasRefused && (
                 <section>
@@ -335,6 +386,20 @@ export const SyncDialog: React.FC<SyncDialogProps> = ({
                     </span>
                     {rate !== null && <span>{formatSize(rate)}/s</span>}
                     {snapshotSeconds !== null && <span>this snapshot {formatDuration(snapshotSeconds)}</span>}
+                    {progress.mode === 'full' && progress.estimatedBytes ? (
+                      <span title="Bytes still to send at the average rate since this snapshot started; a rough guide">
+                        <strong>
+                          {secondsLeft !== null
+                            ? `${formatRough(secondsLeft)} left`
+                            : percent !== null && percent >= 100
+                              ? 'finishing…'
+                              : 'time left: in a minute'}
+                        </strong>
+                        {total > 1 && secondsLeft !== null ? ' for this snapshot' : ''}
+                      </span>
+                    ) : (
+                      progress.mode && <span>time left unknown</span>
+                    )}
                   </div>
                   {progress.mode !== 'full' && (
                     <p className={styles.note}>An incremental's size is not known in advance, so there is no percentage.</p>

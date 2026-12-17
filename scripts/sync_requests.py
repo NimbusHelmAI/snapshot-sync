@@ -38,7 +38,7 @@ import shlex
 import sys
 
 CONFIG_NAMES = ("root", "home", "src")
-BATCH_MAX = 20
+BATCH_MAX = 100  # a whole sync chain; must match SYNC_BATCH_MAX in backend/src/server.ts
 ID_RE = re.compile(r"^[0-9]+$")
 REQUEST_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 LOG_TAIL_LINES = 15

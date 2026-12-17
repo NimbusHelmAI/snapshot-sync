@@ -173,12 +173,13 @@ pass "6: an interrupted request is marked failed and never re-run"
 
 # 7. Requests that do not check out are set aside as .invalid; the sync script never runs.
 D="$T/disk"
+TOO_MANY="$(seq -s, 1 101 | sed 's/[0-9][0-9]*/"&"/g')"  # one more than BATCH_MAX
 for bad in \
   '{"requestId":"'$RAW_ID'","config":"bogus","ids":["11"],"path":"'$D'"}' \
   '{"requestId":"'$RAW_ID'","config":"root","ids":["11","11"],"path":"'$D'"}' \
   '{"requestId":"'$RAW_ID'","config":"root","ids":["11;rm"],"path":"'$D'"}' \
   '{"requestId":"'$RAW_ID'","config":"root","ids":[],"path":"'$D'"}' \
-  '{"requestId":"'$RAW_ID'","config":"root","ids":["1","2","3","4","5","6","7","8","9","10","11","12","13","14","15","16","17","18","19","20","21"],"path":"'$D'"}' \
+  '{"requestId":"'$RAW_ID'","config":"root","ids":['"$TOO_MANY"'],"path":"'$D'"}' \
   '{"requestId":"'$RAW_ID'","config":"root","ids":["11"],"path":"/somewhere/else"}' \
   '{"requestId":"'$RAW_ID'","config":"root","ids":["11"],"path":"relative"}' \
   '{"requestId":"'$RAW_ID'","config":"root","ids":["11"],"path":"'$D'","dryRun":"yes"}' \

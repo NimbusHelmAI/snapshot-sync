@@ -8,7 +8,7 @@
  */
 
 import React, { useState, useEffect, useRef } from 'react';
-import { loadConfigStatus, loadSnapshots, loadCurrentSync, loadSyncResult, loadBackupPath, saveBackupPath, loadBackupLinks, loadLocalLinks } from '../utils/snapshotApi';
+import { loadConfigStatus, loadSnapshots, loadCurrentSync, loadSyncResult, loadBackupPath, saveBackupPath, loadBackupLinks, loadLocalLinks, loadSyncChain } from '../utils/snapshotApi';
 import { browseSnapshot, previewFile, formatSize, formatModified } from '../utils/snapshotApi';
 import type { BrowseItem, BrowseTarget, FilePreview } from '../types';
 import styles from './SnapshotComparison.module.css';
@@ -18,7 +18,7 @@ import type { MenuItem } from './SnapshotActionMenu';
 import { chainOf } from '../utils/snapshotChains';
 import { DeleteDialog } from './DeleteDialog';
 import { SyncDialog } from './SyncDialog';
-import type { DeleteKind, DeleteResult, DeleteSide, SyncResult } from '../utils/snapshotApi';
+import type { DeleteKind, DeleteResult, DeleteSide, SyncChain, SyncResult } from '../utils/snapshotApi';
 
 /** Shown on Restore and on ←, which are still inert (NHA-93 covers only local → backup). */
 const SYNC_DISABLED_HINT =
@@ -109,6 +109,9 @@ interface DeleteTarget {
 
 /** How often the open snapshot lists are re-read, to catch snapper's own changes. */
 const LIST_REFRESH_MS = 60_000;
+/** Links behind the list are read again after this long, at most LINKS_RETRY_MAX times. */
+const LINKS_RETRY_MS = 3000;
+const LINKS_RETRY_MAX = 5;
 
 /** The open row menu: which snapshot it is for, and where to draw it. */
 interface SnapshotMenu {
@@ -174,8 +177,13 @@ export const SnapshotComparison: React.FC = () => {
 
   // Parent links per backup config, keyed by configKey: { snapshotId: parentId | null }.
   const [parentLinks, setParentLinks] = useState<Record<string, Record<string, string | null>>>({});
+  // Re-reads of links that were behind the list: how many so far, and the pending timer.
+  const linkRetries = useRef<Record<string, number>>({});
+  const linkRetryTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   // The open row menu (⋯ or right-click). Null means closed.
   const [menu, setMenu] = useState<SnapshotMenu | null>(null);
+  // The sync chain of the config the open menu is on (local disk only), NHA-127.
+  const [menuChain, setMenuChain] = useState<SyncChain | 'loading' | { error: string } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
   const [syncTarget, setSyncTarget] = useState<SyncTarget | null>(null);
   // The sync queued or running on the host, if any. Lets the page show a sync
@@ -333,12 +341,34 @@ export const SnapshotComparison: React.FC = () => {
   // Parent links are read once per expanded config: from the backup disk for the
   // external disk, from the local export for the local disk. The
   // reload in toggleExpanded drops them, so they are read again after a change.
+  // The links come from an export the host rewrites right after a sync, which can land
+  // a moment after the list is re-read: links that lack a listed snapshot are behind,
+  // so they are read again a few seconds later (up to LINKS_RETRY_MAX times).
   useEffect(() => {
     for (const disk of [left, right]) {
       if (disk.type === 'external' && !disk.mounted) continue;
       for (const cfg of disk.configs) {
         const key = configKey(disk.path, cfg.name);
-        if (!expandedConfigs.has(key) || parentLinks[key]) continue;
+        if (!expandedConfigs.has(key)) continue;
+        const have = parentLinks[key];
+        if (have) {
+          const listed = (loadedSnapshots[key] ?? []).filter((sn: any) => !sn.ghost).map((sn: any) => sn.id);
+          const behind = listed.some((id: string) => !(id in have));
+          if (!behind) {
+            linkRetries.current[key] = 0;
+          } else if (!linkRetryTimers.current[key] && (linkRetries.current[key] ?? 0) < LINKS_RETRY_MAX) {
+            linkRetries.current[key] = (linkRetries.current[key] ?? 0) + 1;
+            linkRetryTimers.current[key] = setTimeout(() => {
+              delete linkRetryTimers.current[key];
+              setParentLinks((prev) => {
+                const next = { ...prev };
+                delete next[key];
+                return next;
+              });
+            }, LINKS_RETRY_MS);
+          }
+          continue;
+        }
         const read =
           disk.type === 'external'
             ? loadBackupLinks(cfg.name, disk.path)
@@ -348,7 +378,15 @@ export const SnapshotComparison: React.FC = () => {
           .catch((err) => console.error(`Could not read links for ${cfg.name} on ${disk.path}:`, err));
       }
     }
-  }, [expandedConfigs, parentLinks, left, right]);
+  }, [expandedConfigs, parentLinks, loadedSnapshots, left, right]);
+
+  // Clear pending link re-reads when the page goes away.
+  useEffect(
+    () => () => {
+      Object.values(linkRetryTimers.current).forEach((t) => clearTimeout(t));
+    },
+    [],
+  );
 
   /** Adds snapshots to the selection of one config on one disk. Never removes any. */
   const selectSnapshots = (diskPath: string, configName: string, ids: string[]) => {
@@ -370,6 +408,28 @@ export const SnapshotComparison: React.FC = () => {
       return next;
     });
   };
+
+  // When a menu opens on a local snapshot, read that config's sync chain (NHA-127).
+  useEffect(() => {
+    if (!menu || menu.diskType !== 'local') {
+      setMenuChain(null);
+      return;
+    }
+    const backup = left.type === 'external' ? left : right.type === 'external' ? right : null;
+    if (!backup) {
+      setMenuChain({ error: 'Show the backup disk on the other side to see the sync chain.' });
+      return;
+    }
+    let alive = true;
+    setMenuChain('loading');
+    loadSyncChain(menu.config, backup.path)
+      .then((chain) => alive && setMenuChain(chain))
+      .catch((error) => alive && setMenuChain({ error: error instanceof Error ? error.message : String(error) }));
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [menu?.diskPath, menu?.config, menu?.snapshotId, menu?.diskType]);
 
   /** Opens the delete dialog for the selected snapshots of one config on one disk. */
   const openDelete = (disk: DiskSide, configName: string, ids: string[]) => {
@@ -842,6 +902,7 @@ export const SnapshotComparison: React.FC = () => {
           onClearSelection={clearSelection}
           onDelete={openDelete}
           onSync={backupDisk?.mounted ? openSync : undefined}
+          parentLinks={parentLinks}
         />
 
         {/*
@@ -898,6 +959,7 @@ export const SnapshotComparison: React.FC = () => {
           onClearSelection={clearSelection}
           onDelete={openDelete}
           onSync={backupDisk?.mounted ? openSync : undefined}
+          parentLinks={parentLinks}
         />
       </div>
 
@@ -913,10 +975,10 @@ export const SnapshotComparison: React.FC = () => {
           onDone={handleDeleteDone}
           onSyncFirst={
             deleteTarget.side === 'source' && deleteTarget.kind !== 'leftover'
-              ? (id) => {
+              ? (ids) => {
                   const cfg = deleteTarget.config;
                   setDeleteTarget(null);
-                  openSync(cfg, [id]);
+                  openSync(cfg, ids);
                 }
               : undefined
           }
@@ -972,13 +1034,37 @@ export const SnapshotComparison: React.FC = () => {
             onSelect: () => handleBrowse(menu.config, menu.snapshotId, menu.diskPath),
           },
         ];
-        const chain = links ? chainOf(menu.snapshotId, links) : [];
-        items.push({
-          label: links ? `Select chain (${chain.length})` : 'Select chain',
-          disabled: !links,
-          title: links ? undefined : 'Links for this disk are not available yet. Run the links export, then reload.',
-          onSelect: () => selectSnapshots(menu.diskPath, menu.config, chain),
-        });
+        if (menu.diskType === 'local') {
+          // On the local disk the chain that matters is the sync chain (NHA-127): the base
+          // of the next sync and the unsynced snapshots that will be sent on top of it.
+          const sc = menuChain;
+          if (sc === null || sc === 'loading') {
+            items.push({ label: 'Select chain (…)', disabled: true, onSelect: () => undefined });
+          } else if ('error' in sc) {
+            items.push({ label: 'Select chain', disabled: true, title: sc.error, onSelect: () => undefined });
+          } else {
+            const whole = sc.base ? [sc.base, ...sc.pending] : sc.pending;
+            const inChain = whole.includes(menu.snapshotId);
+            const chain = inChain ? whole : [menu.snapshotId];
+            items.push({
+              label: `Select chain (${chain.length})`,
+              title: inChain
+                ? `The base of the next sync${sc.base ? ` (${sc.base})` : ''} and the unsynced snapshots that will be ` +
+                  'sent on top of it, oldest first. Sync them together.'
+                : `${menu.snapshotId} is not in the pending sync chain` +
+                  (sc.base ? ` (it starts at ${sc.base})` : '') + '; nothing waits on it.',
+              onSelect: () => selectSnapshots(menu.diskPath, menu.config, chain),
+            });
+          }
+        } else {
+          const chain = links ? chainOf(menu.snapshotId, links) : [];
+          items.push({
+            label: links ? `Select chain (${chain.length})` : 'Select chain',
+            disabled: !links,
+            title: links ? undefined : 'Links for this disk are not available yet. Run the links export, then reload.',
+            onSelect: () => selectSnapshots(menu.diskPath, menu.config, chain),
+          });
+        }
         return (
           <SnapshotActionMenu
             x={menu.x}
@@ -1037,6 +1123,8 @@ interface DiskPanelProps {
   onClearSelection: (diskPath: string, configName: string) => void;
   /** Opens the delete dialog for the selected ids of one config on this disk. */
   onDelete: (disk: DiskSide, configName: string, ids: string[]) => void;
+  /** Parent links per config, keyed by configKey(diskPath, config): how each backup copy arrived. */
+  parentLinks: Record<string, Record<string, string | null>>;
   /** Opens the sync dialog for the selected ids of one local config; unset when sync is off. */
   onSync?: (configName: string, ids: string[]) => void;
 }
@@ -1057,6 +1145,7 @@ const DiskPanel: React.FC<DiskPanelProps> = ({
   onClearSelection,
   onDelete,
   onSync,
+  parentLinks,
   // selectedConfig and onConfigSelect - TODO: implement config override UI
 }) => {
   const icon = disk.type === 'local' ? '💾' : '💿';
@@ -1151,6 +1240,7 @@ const DiskPanel: React.FC<DiskPanelProps> = ({
                       onContextMenu={(snapId, x, y) =>
                         onOpenMenu(disk.path, disk.type, cfg.name, snapId, x, y)
                       }
+                      receivedFrom={disk.type !== 'local' ? parentLinks[configKey(disk.path, cfg.name)] : undefined}
                     />
                   ) : (
                     <p className={styles.snapshotPlaceholder}>No snapshots found</p>
