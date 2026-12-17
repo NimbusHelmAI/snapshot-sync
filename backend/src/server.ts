@@ -12,7 +12,8 @@ import {
   backupItem,
   BackupExport,
   LocalExport,
-  nextToSync,
+  syncChain,
+  hasBackupCopy,
 } from './deleteCheck';
 import { randomUUID } from 'crypto';
 
@@ -301,6 +302,20 @@ function localLeftoverIds(config: string): Set<string> {
   return new Set(ids.filter((id) => isLeftoverFolder(path.join(dir, id)) === true));
 }
 
+/**
+ * The ids of an export that are still real snapshots on the local disk. The local
+ * export is written hourly, so snapper's cleanup may have removed some since; those
+ * must not be offered as part of a chain. When the disk cannot be read, the export
+ * is used as it is.
+ */
+function liveLocalIds(config: string, exported: string[]): string[] {
+  const onDisk = listSnapshotIds(localConfigDir(config));
+  if (onDisk === null) return exported;
+  const present = new Set(onDisk);
+  const leftovers = localLeftoverIds(config);
+  return exported.filter((id) => present.has(id) && !leftovers.has(id));
+}
+
 app.use((req: Request, res: Response, next) => {
   // req.hostname is the Host header with the port stripped.
   if (!ALLOWED_HOSTNAMES.has(req.hostname)) {
@@ -500,6 +515,45 @@ function readBackupExport(file: string): BackupExport {
   }
   return data as BackupExport;
 }
+
+/**
+ * The sync chain of a config (NHA-127): the base of the next sync and the unsynced
+ * local snapshots newer than it, which will be sent on top of each other, oldest
+ * first. Query: path=<backup disk>. Read-only.
+ */
+app.get('/api/sync-chain/:config', (req: Request, res: Response) => {
+  const config = req.params.config;
+  if (!(CONFIG_NAMES as readonly string[]).includes(config)) {
+    return res.status(400).json({ error: 'Unknown config' });
+  }
+  const queryPath = typeof req.query.path === 'string' ? req.query.path : '';
+  if (!queryPath || !isBackupPath(queryPath)) {
+    return res.status(400).json({ error: 'path must be the backup disk' });
+  }
+  if (!isMountPoint(queryPath)) {
+    return res.status(503).json({ error: 'Backup disk is not mounted' });
+  }
+  if (!LINKS_DIR) {
+    return res.status(503).json({ error: 'LINKS_DIR is not set; links are not exported' });
+  }
+  let local: LocalExport;
+  let backup: BackupExport;
+  try {
+    local = JSON.parse(readTextFile(path.join(LINKS_DIR, `local-${config}.json`)));
+    backup = readBackupExport(path.join(LINKS_DIR, `${config}.json`));
+  } catch (error) {
+    if (error instanceof ExportFormatError) return res.status(409).json({ error: error.message });
+    if (isMissingError(error)) {
+      return res.status(404).json({ error: `No exported links for ${config}; run the links export first` });
+    }
+    return res.status(500).json({ error: describeError(error) });
+  }
+  const recorded = readIncrementalBase(queryPath, config);
+  // A base that is gone locally cannot be sent on top of: the next sync is a full send.
+  const base = recorded !== null && local.snapshots[recorded] ? recorded : null;
+  const pending = syncChain(liveLocalIds(config, Object.keys(local.snapshots)), (id) => hasBackupCopy(config, id, local, backup), base);
+  res.json({ config, base, recordedBase: recorded, pending });
+});
 
 // Parent links of the local disk, from the local export (scripts/export_local_links.sh).
 app.get('/api/local-chains/:config', (req: Request, res: Response) => {
@@ -766,8 +820,16 @@ app.post('/api/delete-requests', (req: Request, res: Response) => {
       refused: plan.refused,
       onlyCopy: plan.onlyCopy,
       incrementalBase: plan.incrementalBase,
-      // What to sync first so the base moves on and this delete needs no full send.
-      syncFirst: plan.incrementalBase ? nextToSync(Object.keys(local.snapshots), plan.incrementalBase, batch) : null,
+      // The unsynced snapshots that will be sent on top of the base (NHA-127): syncing
+      // them first moves the base on, so this delete needs no full send.
+      chain: plan.incrementalBase
+        ? syncChain(
+            liveLocalIds(config, Object.keys(local.snapshots)),
+            (id) => hasBackupCopy(config, id, local, backup),
+            plan.incrementalBase,
+            batch,
+          )
+        : [],
     });
   }
   if (plan.refused.length > 0) {
@@ -830,7 +892,9 @@ app.get('/api/delete-requests/:requestId', (req: Request, res: Response) => {
 // to btrfs_snapshot_sync.sh; that script checks every snapshot again before it
 // sends anything. Only one sync is queued or running at a time.
 const SYNC_DIR = process.env.SYNC_DIR || '';
-const SYNC_BATCH_MAX = 20;
+// Large enough for a whole sync chain (the base plus every unsynced snapshot after it).
+// Each snapshot after the first is an incremental send on top of the one before it.
+const SYNC_BATCH_MAX = 100;
 
 /** Id of the sync request that is queued or running, or null. Its request file stays until the host finishes it. */
 function syncInProgress(): string | null {
@@ -913,13 +977,19 @@ app.post('/api/sync-requests', (req: Request, res: Response) => {
   const leftovers = localLeftoverIds(config);
   const backupDir = backupConfigDir(queryPath, config);
   const refused: { id: string; reason: string }[] = [];
+  // Already on the backup disk: nothing to send, and nothing wrong with the selection
+  // (e.g. the base at the start of a selected sync chain). Skipped, not refused.
+  const skipped: string[] = [];
+  // No longer on the local disk (snapper's cleanup removed it after the list was read):
+  // nothing to send and nothing to decide. Skipped too; a chain carries on without it.
+  const gone: string[] = [];
   for (const id of ordered) {
-    if (!localIds.has(id)) refused.push({ id, reason: 'not on the local disk' });
+    if (!localIds.has(id)) gone.push(id);
     else if (leftovers.has(id)) refused.push({ id, reason: 'leftover folder: the snapshot inside is gone' });
-    else if (existsSync(path.join(backupDir, id))) refused.push({ id, reason: 'already on the backup disk' });
+    else if (existsSync(path.join(backupDir, id))) skipped.push(id);
   }
   const refusedIds = new Set(refused.map((r) => r.id));
-  const allowed = ordered.filter((id) => !refusedIds.has(id));
+  const allowed = ordered.filter((id) => !refusedIds.has(id) && !skipped.includes(id) && !gone.includes(id));
 
   let busy: string | null;
   try {
@@ -929,13 +999,16 @@ app.post('/api/sync-requests', (req: Request, res: Response) => {
   }
   // dryRun: the dialog shows the plan before the user confirms. Nothing is queued.
   if (body.dryRun === true) {
-    return res.json({ allowed, refused, busy: busy !== null });
+    return res.json({ allowed, refused, skipped, gone, busy: busy !== null });
   }
   if (busy) {
     return res.status(409).json({ error: 'A sync is already queued or running; wait for it to finish', requestId: busy });
   }
   if (refused.length > 0) {
     return res.status(409).json({ error: 'Some snapshots cannot be synced', refused });
+  }
+  if (allowed.length === 0) {
+    return res.status(409).json({ error: 'Nothing to send: the selected snapshots are already on the backup disk or no longer on the local disk', skipped, gone });
   }
 
   const requestId = randomUUID();

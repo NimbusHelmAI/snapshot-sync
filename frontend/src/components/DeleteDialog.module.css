@@ -138,3 +138,10 @@
   opacity: 0.5;
   cursor: default;
 }
+
+/* Buttons side by side inside a warning section. */
+.buttonRow {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}

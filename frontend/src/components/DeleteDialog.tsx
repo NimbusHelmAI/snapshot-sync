@@ -20,6 +20,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  idsText,
   previewDelete,
   requestDelete,
   loadDeleteResult,
@@ -45,8 +46,8 @@ export interface DeleteDialogProps {
   onClose: () => void;
   /** Called once with the host's result, so the caller can reload and deselect. */
   onDone: (result: DeleteResult) => void;
-  /** Local disk only: close this dialog and open a sync of this one snapshot. */
-  onSyncFirst?: (id: string) => void;
+  /** Local disk only: close this dialog and open a sync of these snapshots (oldest first). */
+  onSyncFirst?: (ids: string[]) => void;
 }
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -345,23 +346,38 @@ export const DeleteDialog: React.FC<DeleteDialogProps> = ({
                     Deleting it makes that sync a full send (it can take hours and cannot resume if
                     interrupted).
                   </p>
-                  {plan.syncFirst ? (
-                    <p>
-                      To avoid that, sync <strong>{plan.syncFirst}</strong> first: it is a small
-                      incremental send, and afterwards {baseAllowed} can be deleted without this warning.
+                  {plan.chain && plan.chain.length > 0 ? (
+                    <>
+                      <p>
+                        <strong>{baseAllowed}</strong> is the start of a chain:{' '}
+                        <strong>{idsText(plan.chain)}</strong> {plan.chain.length === 1 ? 'is' : 'are'} not on
+                        the backup yet and will be sent on top of it, one after another. Sync{' '}
+                        {plan.chain.length === 1 ? 'it' : 'them'} first and {baseAllowed} can be deleted
+                        without this warning.
+                      </p>
                       {onSyncFirst && (
-                        <>
-                          {' '}
+                        <p className={styles.buttonRow}>
                           <button
                             className={styles.secondary}
-                            onClick={() => onSyncFirst(plan.syncFirst!)}
+                            onClick={() => onSyncFirst(plan.chain!)}
                             disabled={submitting}
+                            title="Opens the sync dialog with the whole chain, oldest first"
                           >
-                            Sync {plan.syncFirst} first
+                            Sync the chain first ({plan.chain.length})
                           </button>
-                        </>
+                          {plan.chain.length > 1 && (
+                            <button
+                              className={styles.secondary}
+                              onClick={() => onSyncFirst([plan.chain![0]])}
+                              disabled={submitting}
+                              title={`The minimum: once ${plan.chain[0]} is on the backup, the next sync builds on it instead of ${baseAllowed}`}
+                            >
+                              Sync only {plan.chain[0]}
+                            </button>
+                          )}
+                        </p>
                       )}
-                    </p>
+                    </>
                   ) : (
                     <p>
                       No newer snapshot exists yet. Once snapper takes one, sync it first and{' '}

@@ -238,11 +238,37 @@ export interface DeletePlan {
    */
   incrementalBase: string | null;
   /**
-   * When incrementalBase is set: the local snapshot to sync first (the oldest newer
-   * one not being deleted). Syncing it moves the base on, so the delete needs no
-   * full send. Null when no newer snapshot exists yet.
+   * When incrementalBase is set: the unsynced local snapshots newer than it, oldest
+   * first (the sync chain, NHA-127). They are sent on top of each other starting from
+   * the base; syncing them (or at least the first) first moves the base on, so the
+   * delete needs no full send. Empty when nothing newer is unsynced.
    */
-  syncFirst?: string | null;
+  chain?: string[];
+}
+
+/** The sync chain of one config (NHA-127). */
+export interface SyncChain {
+  /** The local snapshot the next sync sends on top of; null when none is recorded or it is gone. */
+  base: string | null;
+  /** Unsynced local snapshots newer than the base, oldest first. */
+  pending: string[];
+}
+
+/** Reads the sync chain of one config against the backup disk at backupPath. */
+export async function loadSyncChain(configName: string, backupPath: string): Promise<SyncChain> {
+  const query = `?${new URLSearchParams({ path: backupPath })}`;
+  const response = await fetch(`${apiBaseUrl}/api/sync-chain/${encodeURIComponent(configName)}${query}`);
+  await throwIfNotOk(response, 'Could not read the sync chain');
+  const data = await response.json();
+  return { base: data.base ?? null, pending: data.pending ?? [] };
+}
+
+/** Ids as a short range text: "2372", "2372 and 2373", "2372–2380 (9 snapshots)". */
+export function idsText(ids: string[]): string {
+  if (ids.length === 0) return '';
+  if (ids.length === 1) return ids[0];
+  if (ids.length === 2) return `${ids[0]} and ${ids[1]}`;
+  return `${ids[0]}–${ids[ids.length - 1]} (${ids.length} snapshots)`;
 }
 
 /** The outcome of a queued delete, written by the host script. */
@@ -355,8 +381,12 @@ export async function loadDeleteResult(requestId: string): Promise<DeleteResult 
 export interface SyncPlan {
   /** Snapshots that would be sent, oldest first. */
   allowed: string[];
-  /** Snapshots that would not be sent, and why. */
+  /** Snapshots that would not be sent, and why. These block sending until deselected. */
   refused: { id: string; reason: string }[];
+  /** Snapshots already on the backup disk: nothing to send, so they are skipped (they do not block). */
+  skipped?: string[];
+  /** Snapshots no longer on the local disk (removed after the list was read): skipped, they do not block. */
+  gone?: string[];
   /** True when another sync is already queued or running; a new one is refused until it ends. */
   busy: boolean;
 }

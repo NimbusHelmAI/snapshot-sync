@@ -311,7 +311,27 @@ export const SyncDialog: React.FC<SyncDialogProps> = ({
                   </p>
                 </section>
               ) : (
-                <p className={styles.warn}>Nothing in the selection can be sent.</p>
+                <p className={styles.warn}>
+                  {((plan.skipped?.length ?? 0) > 0 || (plan.gone?.length ?? 0) > 0) && !hasRefused
+                    ? 'Nothing to send: the selection is already on the backup disk or no longer on the local disk.'
+                    : 'Nothing in the selection can be sent.'}
+                </p>
+              )}
+              {plan.skipped && plan.skipped.length > 0 && (
+                <section>
+                  <h3>Already on the backup ({plan.skipped.length}), skipped</h3>
+                  <p className={styles.ids}>{plan.skipped.join(', ')}</p>
+                </section>
+              )}
+              {plan.gone && plan.gone.length > 0 && (
+                <section>
+                  <h3>No longer on the local disk ({plan.gone.length}), skipped</h3>
+                  <p className={styles.ids}>{plan.gone.join(', ')}</p>
+                  <p className={styles.note}>
+                    Removed after the list was read, most likely by snapper&apos;s cleanup. Nothing to send;
+                    the next snapshot is sent on top of the one before it.
+                  </p>
+                </section>
               )}
               {hasRefused && (
                 <section>
